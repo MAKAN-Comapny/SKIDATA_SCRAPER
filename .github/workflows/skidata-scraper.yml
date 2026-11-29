@@ -10,10 +10,15 @@ on:
         type: choice
         options:
           - reconcile
+          - three-way-recon
           - test-connection
           - daily
           - historical
           - scrape-only
+      recon_mode:
+        description: "Reconciliation comparison mode: 'all', 'skidata_vs_odoo', 'skidata_vs_fabric', 'fabric_vs_odoo'"
+        required: false
+        default: "all"
       month:
         description: "Historical Month: 'both', 'August', 'September', 'Jul', etc. (Used if mode=historical)"
         required: false
@@ -134,6 +139,17 @@ jobs:
             echo "RUNNING DAILY SCRAPER ONLY (Ski Data 5)"
             echo "=========================================================="
             python main.py
+          elif [ "${{ inputs.mode }}" = "three-way-recon" ]; then
+            echo "=========================================================="
+            echo "MAKAN PARKING: 3-WAY RECONCILIATION ENGINE"
+            echo "Branch: feat/reconcile_15days | Month: ${{ inputs.month }}"
+            echo "Mode: ${{ inputs.recon_mode || 'all' }}"
+            echo "=========================================================="
+            if [ -n "${{ inputs.month }}" ] && [ "${{ inputs.month }}" != "both" ] && [ "${{ inputs.month }}" != "" ]; then
+              python run_three_way_reconcile.py --mode monthly --month "${{ inputs.month }}" --recon-mode "${{ inputs.recon_mode || 'all' }}"
+            else
+              python run_three_way_reconcile.py --mode daily --days ${{ inputs.days_count || 15 }}
+            fi
           else
             echo "=========================================================="
             echo "MAKAN PARKING: 15-DAY RECONCILIATION PIPELINE"
@@ -160,6 +176,7 @@ jobs:
               ARGS="$ARGS --dry-run"
             fi
             python run_reconcile.py $ARGS
+            python run_three_way_reconcile.py --mode daily --days ${{ inputs.days_count || 15 }}
           fi
 
       - name: Archive reconciliation reports

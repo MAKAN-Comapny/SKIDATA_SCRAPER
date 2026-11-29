@@ -1,12 +1,13 @@
 /**
  * Makan Parking - 3-Way Reconciliation Hub (Frontend Controller)
- * Connects with FastAPI / Vercel Serverless endpoints:
- *   - GET  /api/daily-recon
- *   - POST /api/monthly-recon
+ * Connects with FastAPI (Local) OR Vercel Serverless (GitHub Actions Dispatch / Polling):
+ *   - GET  /api/daily-recon / /api/status
+ *   - POST /api/monthly-recon / /api/execute
  */
 
 // State
 let dailyData = null;
+let pollInterval = null;
 
 // Initialize on DOM load
 document.addEventListener("DOMContentLoaded", () => {
@@ -24,7 +25,6 @@ document.addEventListener("DOMContentLoaded", () => {
  * Toggle accordion collapse/expand
  */
 function toggleAccordion(id) {
-  // Normalize id: e.g. 'skidataOdoo' -> 'accordionSkidataOdoo'
   const elId = id.startsWith("accordion")
     ? id
     : "accordion" + id.charAt(0).toUpperCase() + id.slice(1);
@@ -63,10 +63,20 @@ async function loadDailyRecon(forceRefresh = false) {
     const data = await response.json();
     dailyData = data;
 
+    // If workflow is currently running in GitHub Actions
+    if (data.status === "running") {
+      if (syncTimeEl) {
+        syncTimeEl.textContent = "⏳ GitHub Actions workflow is executing live reconciliation...";
+      }
+      return;
+    }
+
     // Update execution timestamp
     if (syncTimeEl && data.execution_time) {
       const dt = new Date(data.execution_time);
-      syncTimeEl.textContent = `Last sync: ${dt.toLocaleDateString()} ${dt.toLocaleTimeString()} (${data.start_date} to ${data.end_date})`;
+      syncTimeEl.textContent = `Last sync: ${dt.toLocaleDateString()} ${dt.toLocaleTimeString()} (${data.start_date || ""} to ${data.end_date || ""})`;
+    } else if (syncTimeEl && data.message) {
+      syncTimeEl.textContent = data.message;
     }
 
     // Render each comparison
@@ -91,15 +101,14 @@ async function loadDailyRecon(forceRefresh = false) {
   } catch (err) {
     console.error("Failed to load daily reconciliation:", err);
     if (syncTimeEl) {
-      syncTimeEl.textContent = `Sync failed: ${err.message}. (Running in offline/fallback mode)`;
+      syncTimeEl.textContent = `Sync status: Ready (Awaiting GitHub Actions trigger).`;
     }
-    // Show error badges
     ["skidataOdoo", "skidataFabric", "fabricOdoo"].forEach((key) => {
       const metricsEl = document.getElementById(
         "metrics" + key.charAt(0).toUpperCase() + key.slice(1)
       );
       if (metricsEl) {
-        metricsEl.innerHTML = `<span class="badge badge-warning">Sync Warning</span>`;
+        metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting Sync</span>`;
       }
     });
   }
@@ -162,7 +171,7 @@ function renderComparisonSection(key, compData, nameA, nameB) {
             const statusClass =
               row.Status === "MATCH"
                 ? "badge-match"
-                : row.Status.startsWith("MISSING")
+                : row.Status && row.Status.startsWith("MISSING")
                 ? "badge-mismatch"
                 : "badge-warning";
             const diffClass = row.Diff_Tickets === 0 ? "" : "font-weight: 700; color: #dc2626;";
@@ -236,7 +245,7 @@ async function runMonthlyRecon() {
     runBtn.disabled = true;
     const btnText = runBtn.querySelector(".btn-text");
     const btnSpinner = runBtn.querySelector(".btn-spinner");
-    if (btnText) btnText.textContent = "⏳ Running Engine (Reading Recon_Input & APIs)...";
+    if (btnText) btnText.textContent = "⏳ Triggering Workflow...";
     if (btnSpinner) btnSpinner.style.display = "inline-block";
   }
 
@@ -247,6 +256,7 @@ async function runMonthlyRecon() {
       body: JSON.stringify({
         month: month,
         recon_mode: reconMode,
+        mode: "three-way-recon",
       }),
     });
 
@@ -256,143 +266,207 @@ async function runMonthlyRecon() {
 
     const result = await response.json();
 
-    // Show Results
-    if (resultsContainer) {
-      resultsContainer.style.display = "block";
+    // Mode A: Direct Execution (FastAPI local server)
+    if (result.comparisons) {
+      renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, sharepointBadge, comparisonsWrapper, month, reconMode);
+      resetRunButton();
+      return;
     }
 
-    if (bannerTitle) {
-      bannerTitle.textContent = `Monthly Audit Complete: ${month}`;
-    }
+    // Mode B: Dispatched to GitHub Actions (Vercel Serverless)
+    if (result.ok) {
+      const btnText = runBtn ? runBtn.querySelector(".btn-text") : null;
+      if (btnText) btnText.textContent = "⚡ Dispatched to GitHub Actions! Polling status...";
 
-    if (bannerSub) {
-      bannerSub.textContent = `Reconciliation executed for ${result.start_date} to ${result.end_date} (Mode: ${reconMode.toUpperCase()})`;
-    }
+      if (resultsContainer) resultsContainer.style.display = "block";
+      if (bannerTitle) bannerTitle.textContent = `Reconciliation In Progress (${month})`;
+      if (bannerSub) bannerSub.textContent = `GitHub Actions workflow is running in MAKAN-Comapny organization. Checking status...`;
 
-    if (sharepointBadge) {
-      const filename = result.report_file || `Monthly_Reconciliation_${month}.xlsx`;
-      sharepointBadge.innerHTML = `📁 Audit Excel uploaded to SharePoint: <strong>Recon_Output(Daily + Monthly)/${filename}</strong>`;
-    }
-
-    // Render Monthly Comparisons
-    if (comparisonsWrapper && result.comparisons) {
-      comparisonsWrapper.innerHTML = "";
-
-      Object.entries(result.comparisons).forEach(([compKey, compData]) => {
-        const titleMap = {
-          skidata_vs_odoo: "SkiData vs. Live Odoo ERP",
-          skidata_vs_fabric: "SkiData vs. Microsoft Fabric",
-          fabric_vs_odoo: "Microsoft Fabric vs. Live Odoo ERP",
-        };
-        const title = titleMap[compKey] || compData.name;
-        const summary = compData.summary || {};
-        const isParity = summary.parity_percentage >= 99.0 && summary.total_ticket_variance === 0;
-
-        const card = document.createElement("div");
-        card.className = "accordion-item open";
-        card.style.marginTop = "20px";
-
-        card.innerHTML = `
-          <div class="accordion-header" style="cursor: default;">
-            <div class="acc-title-group">
-              <span class="acc-icon">📑</span>
-              <div>
-                <h3>${title}</h3>
-                <span class="acc-desc">Monthly transaction parity breakdown</span>
-              </div>
-            </div>
-            <div class="acc-metrics">
-              <span class="badge ${isParity ? 'badge-match' : 'badge-warning'}">
-                ${isParity ? '✅ 100% Parity' : `⚠️ ${summary.parity_percentage}% Parity`}
-              </span>
-            </div>
-          </div>
-          <div class="accordion-body" style="display: block;">
-            <div class="kpi-grid">
-              <div class="kpi-chip">
-                <div class="kpi-chip-title">Audited Days</div>
-                <div class="kpi-chip-value">${summary.total_days || 0}</div>
-              </div>
-              <div class="kpi-chip">
-                <div class="kpi-chip-title">Parity Rate</div>
-                <div class="kpi-chip-value" style="color: ${isParity ? '#059669' : '#dc2626'};">${summary.parity_percentage || 0}%</div>
-              </div>
-              <div class="kpi-chip">
-                <div class="kpi-chip-title">Total Ticket Variance</div>
-                <div class="kpi-chip-value" style="color: ${summary.total_ticket_variance === 0 ? '#059669' : '#dc2626'};">${summary.total_ticket_variance || 0}</div>
-              </div>
-              <div class="kpi-chip">
-                <div class="kpi-chip-title">Revenue Variance (SAR)</div>
-                <div class="kpi-chip-value">${Number(summary.total_revenue_variance || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
-              </div>
-            </div>
-
-            <div class="table-wrapper">
-              <table class="recon-table">
-                <thead>
-                  <tr>
-                    <th>Date</th>
-                    <th>System A Tickets</th>
-                    <th>System B Tickets</th>
-                    <th>Diff (Tickets)</th>
-                    <th>System A SAR</th>
-                    <th>System B SAR</th>
-                    <th>Diff (SAR)</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${(compData.daily_matrix || [])
-                    .map((row) => `
-                      <tr>
-                        <td><strong>${row.Date}</strong></td>
-                        <td>${Number(row.Tickets_A || 0).toLocaleString()}</td>
-                        <td>${Number(row.Tickets_B || 0).toLocaleString()}</td>
-                        <td style="${row.Diff_Tickets !== 0 ? 'font-weight:700; color:#dc2626;' : ''}">
-                          ${row.Diff_Tickets > 0 ? '+' : ''}${row.Diff_Tickets}
-                        </td>
-                        <td>${Number(row.Revenue_A || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                        <td>${Number(row.Revenue_B || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                        <td>${Number(row.Diff_Revenue || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                        <td><span class="badge ${row.Status === 'MATCH' ? 'badge-match' : 'badge-warning'}">${row.Status}</span></td>
-                      </tr>
-                    `)
-                    .join("")}
-                </tbody>
-              </table>
-            </div>
-
-            ${(compData.missing_in_b_count > 0 || compData.missing_in_a_count > 0) ? `
-              <div class="drilldown-box">
-                <h4>⚠️ Discrepancy Ticket Drill-Down (${(compData.missing_in_b_count || 0) + (compData.missing_in_a_count || 0)} Total)</h4>
-                <div class="tickets-tag-cloud">
-                  ${(compData.missing_in_b_sample || []).map(t => `<span class="ticket-tag" title="${t.Date}">${t.Ticket_Number}</span>`).join("")}
-                  ${(compData.missing_in_a_sample || []).map(t => `<span class="ticket-tag" style="border-color:#f59e0b;" title="${t.Date}">${t.Ticket_Number}</span>`).join("")}
-                </div>
-              </div>
-            ` : ''}
-          </div>
-        `;
-
-        comparisonsWrapper.appendChild(card);
-      });
-    }
-
-    // Scroll to results
-    if (resultsContainer) {
-      resultsContainer.scrollIntoView({ behavior: "smooth" });
+      pollWorkflowForResults(resultsContainer, bannerTitle, bannerSub, sharepointBadge, comparisonsWrapper, month, reconMode);
+    } else {
+      throw new Error(result.detail || result.error || "Unknown dispatch response");
     }
 
   } catch (err) {
     console.error("Monthly reconciliation run failed:", err);
-    alert(`Monthly reconciliation failed: ${err.message}`);
-  } finally {
-    if (runBtn) {
-      runBtn.disabled = false;
-      const btnText = runBtn.querySelector(".btn-text");
-      const btnSpinner = runBtn.querySelector(".btn-spinner");
-      if (btnText) btnText.textContent = "▶ Run Monthly Reconciliation";
-      if (btnSpinner) btnSpinner.style.display = "none";
+    alert(`Monthly reconciliation trigger failed: ${err.message}`);
+    resetRunButton();
+  }
+}
+
+/**
+ * Polls GitHub Actions workflow via /api/status until artifact is ready
+ */
+function pollWorkflowForResults(resultsContainer, bannerTitle, bannerSub, sharepointBadge, comparisonsWrapper, month, reconMode) {
+  if (pollInterval) clearInterval(pollInterval);
+  let seconds = 0;
+
+  pollInterval = setInterval(async () => {
+    seconds += 3;
+    const btnText = document.querySelector("#runMonthlyBtn .btn-text");
+    if (btnText) btnText.textContent = `⏳ Running in GitHub Actions (${seconds}s)...`;
+
+    try {
+      const sRes = await fetch("/api/status");
+      if (sRes.ok) {
+        const data = await sRes.json();
+
+        if (data.comparisons && Object.keys(data.comparisons).length > 0) {
+          clearInterval(pollInterval);
+          renderMonthlyResults(data, resultsContainer, bannerTitle, bannerSub, sharepointBadge, comparisonsWrapper, month, reconMode);
+          resetRunButton();
+        } else if (data.status === "completed" && !data.comparisons) {
+          clearInterval(pollInterval);
+          if (bannerTitle) bannerTitle.textContent = `Workflow Completed: ${month}`;
+          if (bannerSub) bannerSub.textContent = data.message || "Excel report uploaded to SharePoint.";
+          resetRunButton();
+        }
+      }
+    } catch (e) {
+      console.warn("Polling error:", e);
     }
+
+    if (seconds >= 300) { // 5 minutes timeout
+      clearInterval(pollInterval);
+      resetRunButton();
+      alert("Workflow execution is taking longer than expected. Please check GitHub Actions in your organization.");
+    }
+  }, 3000);
+}
+
+function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, sharepointBadge, comparisonsWrapper, month, reconMode) {
+  if (resultsContainer) {
+    resultsContainer.style.display = "block";
+  }
+
+  if (bannerTitle) {
+    bannerTitle.textContent = `Monthly Audit Complete: ${month}`;
+  }
+
+  if (bannerSub) {
+    bannerSub.textContent = `Reconciliation executed for ${result.start_date || month} to ${result.end_date || ""} (Mode: ${reconMode.toUpperCase()})`;
+  }
+
+  if (sharepointBadge) {
+    const filename = result.report_file || `Monthly_Reconciliation_${month}.xlsx`;
+    sharepointBadge.innerHTML = `📁 Audit Excel uploaded to SharePoint: <strong>Recon_Output(Daily + Monthly)/${filename}</strong>`;
+  }
+
+  if (comparisonsWrapper && result.comparisons) {
+    comparisonsWrapper.innerHTML = "";
+
+    Object.entries(result.comparisons).forEach(([compKey, compData]) => {
+      const titleMap = {
+        skidata_vs_odoo: "SkiData vs. Live Odoo ERP",
+        skidata_vs_fabric: "SkiData vs. Microsoft Fabric",
+        fabric_vs_odoo: "Microsoft Fabric vs. Live Odoo ERP",
+      };
+      const title = titleMap[compKey] || compData.name;
+      const summary = compData.summary || {};
+      const isParity = summary.parity_percentage >= 99.0 && summary.total_ticket_variance === 0;
+
+      const card = document.createElement("div");
+      card.className = "accordion-item open";
+      card.style.marginTop = "20px";
+
+      card.innerHTML = `
+        <div class="accordion-header" style="cursor: default;">
+          <div class="acc-title-group">
+            <span class="acc-icon">📑</span>
+            <div>
+              <h3>${title}</h3>
+              <span class="acc-desc">Monthly transaction parity breakdown</span>
+            </div>
+          </div>
+          <div class="acc-metrics">
+            <span class="badge ${isParity ? 'badge-match' : 'badge-warning'}">
+              ${isParity ? '✅ 100% Parity' : `⚠️ ${summary.parity_percentage}% Parity`}
+            </span>
+          </div>
+        </div>
+        <div class="accordion-body" style="display: block;">
+          <div class="kpi-grid">
+            <div class="kpi-chip">
+              <div class="kpi-chip-title">Audited Days</div>
+              <div class="kpi-chip-value">${summary.total_days || 0}</div>
+            </div>
+            <div class="kpi-chip">
+              <div class="kpi-chip-title">Parity Rate</div>
+              <div class="kpi-chip-value" style="color: ${isParity ? '#059669' : '#dc2626'};">${summary.parity_percentage || 0}%</div>
+            </div>
+            <div class="kpi-chip">
+              <div class="kpi-chip-title">Total Ticket Variance</div>
+              <div class="kpi-chip-value" style="color: ${summary.total_ticket_variance === 0 ? '#059669' : '#dc2626'};">${summary.total_ticket_variance || 0}</div>
+            </div>
+            <div class="kpi-chip">
+              <div class="kpi-chip-title">Revenue Variance (SAR)</div>
+              <div class="kpi-chip-value">${Number(summary.total_revenue_variance || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
+            </div>
+          </div>
+
+          <div class="table-wrapper">
+            <table class="recon-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>System A Tickets</th>
+                  <th>System B Tickets</th>
+                  <th>Diff (Tickets)</th>
+                  <th>System A SAR</th>
+                  <th>System B SAR</th>
+                  <th>Diff (SAR)</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(compData.daily_matrix || [])
+                  .map((row) => `
+                    <tr>
+                      <td><strong>${row.Date}</strong></td>
+                      <td>${Number(row.Tickets_A || 0).toLocaleString()}</td>
+                      <td>${Number(row.Tickets_B || 0).toLocaleString()}</td>
+                      <td style="${row.Diff_Tickets !== 0 ? 'font-weight:700; color:#dc2626;' : ''}">
+                        ${row.Diff_Tickets > 0 ? '+' : ''}${row.Diff_Tickets}
+                      </td>
+                      <td>${Number(row.Revenue_A || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                      <td>${Number(row.Revenue_B || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                      <td>${Number(row.Diff_Revenue || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                      <td><span class="badge ${row.Status === 'MATCH' ? 'badge-match' : 'badge-warning'}">${row.Status}</span></td>
+                    </tr>
+                  `)
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+
+          ${(compData.missing_in_b_count > 0 || compData.missing_in_a_count > 0) ? `
+            <div class="drilldown-box">
+              <h4>⚠️ Discrepancy Ticket Drill-Down (${(compData.missing_in_b_count || 0) + (compData.missing_in_a_count || 0)} Total)</h4>
+              <div class="tickets-tag-cloud">
+                ${(compData.missing_in_b_sample || []).map(t => `<span class="ticket-tag" title="${t.Date}">${t.Ticket_Number}</span>`).join("")}
+                ${(compData.missing_in_a_sample || []).map(t => `<span class="ticket-tag" style="border-color:#f59e0b;" title="${t.Date}">${t.Ticket_Number}</span>`).join("")}
+              </div>
+            </div>
+          ` : ''}
+        </div>
+      `;
+
+      comparisonsWrapper.appendChild(card);
+    });
+  }
+
+  if (resultsContainer) {
+    resultsContainer.scrollIntoView({ behavior: "smooth" });
+  }
+}
+
+function resetRunButton() {
+  const runBtn = document.getElementById("runMonthlyBtn");
+  if (runBtn) {
+    runBtn.disabled = false;
+    const btnText = runBtn.querySelector(".btn-text");
+    const btnSpinner = runBtn.querySelector(".btn-spinner");
+    if (btnText) btnText.textContent = "▶ Run Monthly Reconciliation";
+    if (btnSpinner) btnSpinner.style.display = "none";
   }
 }

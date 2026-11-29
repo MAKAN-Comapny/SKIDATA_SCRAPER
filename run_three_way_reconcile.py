@@ -147,6 +147,14 @@ def main() -> int:
                 f"Rev Variance: {summary.get('total_revenue_variance')} SAR"
             )
 
+    # Save JSON summary report for Vercel Portal consumption
+    import os
+    os.makedirs(args.output_dir, exist_ok=True)
+    json_path = os.path.join(args.output_dir, "latest_recon_result.json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2, default=str)
+    logger.info(f"Reconciliation JSON summary saved: {json_path}")
+
     return 0
 
 
