@@ -1,7 +1,14 @@
 {
   "version": 2,
   "cleanUrls": true,
+  "crons": [
+    {
+      "path": "/api/daily-cron",
+      "schedule": "0 6 * * *"
+    }
+  ],
   "rewrites": [
+    { "source": "/api/daily-cron", "destination": "/api/execute" },
     { "source": "/api/monthly-recon", "destination": "/api/execute" },
     { "source": "/api/daily-recon", "destination": "/api/status" },
     { "source": "/api/(.*)", "destination": "/api/$1" }

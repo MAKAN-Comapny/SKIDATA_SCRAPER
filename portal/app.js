@@ -470,6 +470,69 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
       comparisonsWrapper.appendChild(card);
     });
   }
+}
+
+/**
+ * Triggers on-demand 15-day rolling daily reconciliation
+ */
+async function triggerDailyRecon() {
+  const btn = document.getElementById("runDailyBtn");
+  const btnText = btn ? btn.querySelector(".btn-text") : null;
+  const syncTimeEl = document.getElementById("dailySyncTime");
+
+  if (btn) btn.disabled = true;
+  if (btnText) btnText.textContent = "⏳ Triggering Daily Recon...";
+
+  try {
+    const res = await fetch("/api/execute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "three-way-recon",
+        recon_type: "daily",
+        days_count: 15,
+        recon_mode: "all",
+      }),
+    });
+
+    if (!res.ok) {
+      throw new Error(`Server returned HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    if (data.ok) {
+      if (syncTimeEl) {
+        syncTimeEl.textContent = "⏳ 15-day rolling recon running in GitHub Actions...";
+      }
+      let seconds = 0;
+      const poll = setInterval(async () => {
+        seconds += 3;
+        if (btnText) btnText.textContent = `⏳ Running (${seconds}s)...`;
+        const sRes = await fetch("/api/status");
+        if (sRes.ok) {
+          const sData = await sRes.json();
+          if (sData.comparisons && Object.keys(sData.comparisons).length > 0) {
+            clearInterval(poll);
+            if (btn) btn.disabled = false;
+            if (btnText) btnText.textContent = "↻ Run Daily Recon";
+            loadDailyReconciliation(true);
+          }
+        }
+        if (seconds >= 300) {
+          clearInterval(poll);
+          if (btn) btn.disabled = false;
+          if (btnText) btnText.textContent = "↻ Run Daily Recon";
+        }
+      }, 3000);
+    } else {
+      throw new Error(data.detail || data.error || "Unknown dispatch response");
+    }
+  } catch (err) {
+    alert(`Could not trigger daily recon: ${err.message}`);
+    if (btn) btn.disabled = false;
+    if (btnText) btnText.textContent = "↻ Run Daily Recon";
+  }
+}
 
   if (resultsContainer) {
     resultsContainer.scrollIntoView({ behavior: "smooth" });

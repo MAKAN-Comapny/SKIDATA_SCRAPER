@@ -33,7 +33,12 @@
           <h2>Automated Daily Reconciliation (15-Day Rolling)</h2>
           <p class="section-desc">Automated cron parity checks comparing SharePoint (Ski Data 5), Live Odoo API, and Fabric Warehouse</p>
         </div>
-        <span id="dailySyncTime" class="sync-timestamp">Loading latest sync...</span>
+        <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+          <span id="dailySyncTime" class="sync-timestamp">Loading latest sync...</span>
+          <button id="runDailyBtn" class="btn btn-secondary" onclick="triggerDailyRecon()" style="padding: 6px 14px; font-size: 0.82rem; cursor: pointer;">
+            <span class="btn-text">↻ Run Daily Recon</span>
+          </button>
+        </div>
       </div>
 
       <!-- 3 Accordion Dropdowns -->
