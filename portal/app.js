@@ -80,7 +80,7 @@ async function loadDailyRecon(forceRefresh = false) {
     }
 
     // Render each comparison
-    if (data.comparisons) {
+    if (data.comparisons && Object.keys(data.comparisons).length > 0) {
       if (data.comparisons.skidata_vs_odoo) {
         renderComparisonSection("skidataOdoo", data.comparisons.skidata_vs_odoo, "SkiData", "Odoo");
       }
@@ -90,6 +90,22 @@ async function loadDailyRecon(forceRefresh = false) {
       if (data.comparisons.fabric_vs_odoo) {
         renderComparisonSection("fabricOdoo", data.comparisons.fabric_vs_odoo, "Fabric", "Odoo");
       }
+    } else {
+      // No report artifact yet from a 3-way recon run
+      ["skidataOdoo", "skidataFabric", "fabricOdoo"].forEach((key) => {
+        const metricsEl = document.getElementById(
+          "metrics" + key.charAt(0).toUpperCase() + key.slice(1)
+        );
+        if (metricsEl) {
+          metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting Recon Run</span>`;
+        }
+        const bodyEl = document.getElementById("matrix" + key.charAt(0).toUpperCase() + key.slice(1) + "Body");
+        if (bodyEl) {
+          bodyEl.innerHTML = `<tr><td colspan="8" style="text-align:center; padding: 24px; color: var(--text-muted);">
+            No reconciliation data yet. Select a month below and click <strong>'Start Monthly Reconciliation'</strong> to trigger the engine.
+          </td></tr>`;
+        }
+      });
     }
 
     // Auto-open first accordion by default
