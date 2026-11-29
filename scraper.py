@@ -610,6 +610,60 @@ async def select_report_date(
 
 
 
+async def open_sheet_card(
+    page: Page,
+    sheet_display_name: str,
+    total_timeout_ms: int = 120_000,
+) -> None:
+    """
+    Locate and click a sheet card on the Qlik Sense App Overview page.
+    Supports both modern Material-UI Qlik Sense (MuiTypography / longpress-global-item)
+    and legacy Qlik Sense (qv-content-li-inner).
+    """
+    print(f"Waiting for '{sheet_display_name}' sheet card...")
+    selectors = [
+        f"p[title='{sheet_display_name}']",
+        f"div.longpress-global-item:has(p[title='{sheet_display_name}'])",
+        f"div.longpress-global-item:has-text('{sheet_display_name}')",
+        f"[title='{sheet_display_name}']",
+        f"div.qv-content-li-inner:has(span[title='{sheet_display_name}'])",
+        f"div.qv-content-li-inner:has-text('{sheet_display_name}')",
+    ]
+    deadline = time.monotonic() + (total_timeout_ms / 1000.0)
+    sheet_card = None
+
+    while time.monotonic() < deadline:
+        frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+        for frame in frames:
+            for sel in selectors:
+                try:
+                    el = await frame.query_selector(sel)
+                    if el and await el.is_visible():
+                        sheet_card = el
+                        break
+                except Exception:
+                    pass
+            if sheet_card:
+                break
+        if sheet_card:
+            break
+        await asyncio.sleep(1.0)
+
+    if sheet_card is None:
+        os.makedirs("exports", exist_ok=True)
+        fail_img = os.path.join("exports", f"failed_sheet_{sheet_display_name.replace(' ', '_')}.png")
+        try:
+            await page.screenshot(path=fail_img)
+            print(f"Captured debug screenshot to {fail_img}")
+        except Exception:
+            pass
+        raise RuntimeError(f"Could not find '{sheet_display_name}' sheet card in any frame.")
+
+    await sheet_card.scroll_into_view_if_needed()
+    await sheet_card.click()
+    print(f"Opened '{sheet_display_name}' sheet.")
+
+
 async def run_in_depth_flow(
     page: Page,
     download_dir: str,
@@ -629,48 +683,8 @@ async def run_in_depth_flow(
         await page.wait_for_load_state("load")
     await asyncio.sleep(3)
 
-    # 1) Open the sheet card (prefer span[title] like Qlik hub tiles; then :has-text)
-    sheet_selector_span = (
-        f"div.qv-content-li-inner:has(span[title='{sheet_display_name}'])"
-    )
-    sheet_selector_text = f"div.qv-content-li-inner:has-text('{sheet_display_name}')"
-    print(f"Waiting for '{sheet_display_name}' sheet card...")
-    sheet_frame = await find_frame_with_selector(
-        page, sheet_selector_span, per_frame_timeout_ms=8_000, total_timeout_ms=180_000
-    )
-    sheet_selector = sheet_selector_span
-    if sheet_frame is None:
-        sheet_frame = await find_frame_with_selector(
-            page, sheet_selector_text, per_frame_timeout_ms=8_000, total_timeout_ms=180_000
-        )
-        sheet_selector = sheet_selector_text
-    if sheet_frame is None:
-        for frame in list(page.frames):
-            try:
-                titles = await frame.eval_on_selector_all(
-                    "div.qv-content-li-inner",
-                    "els => els.map(el => el.textContent && el.textContent.trim())",
-                )
-                if titles:
-                    print(
-                        f"Debug: frame {frame.url} qv-content-li-inner texts:",
-                        titles[:25],
-                    )
-            except Exception:
-                continue
-        raise RuntimeError(
-            f"Could not find '{sheet_display_name}' sheet card in any frame."
-        )
-    sheet_card = await sheet_frame.query_selector(sheet_selector)
-    if sheet_card is None and sheet_selector == sheet_selector_span:
-        sheet_card = await sheet_frame.query_selector(sheet_selector_text)
-        if sheet_card is not None:
-            sheet_selector = sheet_selector_text
-    if sheet_card is None:
-        raise RuntimeError("Sheet card element not found after frame detection.")
-    await sheet_card.scroll_into_view_if_needed()
-    await sheet_card.click()
-    print(f"Opened '{sheet_display_name}' sheet.")
+    # 1) Open the sheet card
+    await open_sheet_card(page, sheet_display_name)
 
     # 2) Date filter: open, check if second row already selected; if not, select it and confirm
     date_button_selector = (
@@ -946,19 +960,7 @@ async def run_parking_transactions_flow(
     await asyncio.sleep(3)
 
     # 1) Open the Parking Transactions sheet card
-    sheet_selector = "div.qv-content-li-inner:has(span[title='Parking Transactions'])"
-    print(f"Waiting for '{sheet_display_name}' sheet card...")
-    sheet_frame = await find_frame_with_selector(page, sheet_selector)
-    if sheet_frame is None:
-        raise RuntimeError(
-            f"Could not find '{sheet_display_name}' sheet card in any frame."
-        )
-    sheet_card = await sheet_frame.query_selector(sheet_selector)
-    if sheet_card is None:
-        raise RuntimeError("Sheet card element not found after frame detection.")
-    await sheet_card.scroll_into_view_if_needed()
-    await sheet_card.click()
-    print(f"Opened '{sheet_display_name}' sheet.")
+    await open_sheet_card(page, sheet_display_name)
     await asyncio.sleep(4)
 
     target_date = parse_target_date()
