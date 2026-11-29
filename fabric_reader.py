@@ -539,10 +539,16 @@ class FabricReader:
             df["Mall_Name"] = df["Mall_Name"].apply(normalize_mall_name)
         return df
 
-    def get_ticket_details(self, target_date: date, location_id: Optional[str] = None) -> pd.DataFrame:
+    def get_ticket_details(
+        self,
+        target_date: date,
+        location_id: Optional[str] = None,
+        paid_only: bool = False,
+    ) -> pd.DataFrame:
         """
         Extracts ticket-level details from [{schema_name}].[FactParking] for a specific date
         to isolate exact missing/mismatched ticket sequences.
+        If paid_only is True, filters at the SQL level for Payment > 0 (for Odoo parity).
         """
         if self.mock_mode:
             return self._generate_mock_data("TICKETS")
@@ -573,6 +579,7 @@ class FabricReader:
             date_filter = f"CAST(r.[{date_c}] AS DATE) = '{target_date.isoformat()}'"
 
         loc_filter = f"AND CAST(r.[{loc_c}] AS VARCHAR(100)) = '{location_id}'" if location_id else ""
+        pay_filter = f"AND CAST(r.[{rev_c}] AS DECIMAL(18, 2)) > 0" if paid_only else ""
 
         # Check if DimLocation or DimMalls exists to map Location_ID to Mall Name
         mall_join = ""
@@ -601,7 +608,8 @@ class FabricReader:
         FROM [{self.schema_name}].[{parking_table}] r
         {mall_join}
         WHERE {date_filter}
-          {loc_filter};
+          {loc_filter}
+          {pay_filter};
         """
         logger.info(f"Executing Fabric Ticket Details SQL:\n{sql}")
         try:
@@ -618,7 +626,106 @@ class FabricReader:
                 CAST(r.[{loc_c}] AS VARCHAR(100)) AS [Mall_Name]
             FROM [{self.schema_name}].[{parking_table}] r
             WHERE {date_filter}
-              {loc_filter};
+              {loc_filter}
+              {pay_filter};
+            """
+            df = self.execute_query(sql_fallback)
+
+        from skidata_reader import normalize_mall_name
+        if "Mall_Name" in df.columns:
+            df["Mall_Name"] = df["Mall_Name"].apply(normalize_mall_name)
+        return df
+
+    def get_ticket_details_range(
+        self,
+        start_date: date,
+        end_date: date,
+        location_id: Optional[str] = None,
+        paid_only: bool = False,
+    ) -> pd.DataFrame:
+        """
+        Extracts ticket-level details from [{schema_name}].[FactParking] for a full date range
+        in a single optimized query.
+        """
+        if self.mock_mode:
+            return self._generate_mock_data("TICKETS")
+
+        tables = self.get_schema_tables()
+        table_map = {t.lower(): t for t in tables}
+
+        parking_table = None
+        for cand in ["factparking", "fact_parking", "parking", "parkingtransactions", "vw_factparking", "v_factparking"]:
+            if cand in table_map:
+                parking_table = table_map[cand]
+                break
+        if not parking_table:
+            parking_table = "FactParking"
+
+        cols = self._get_table_columns(parking_table)
+
+        ticket_c = _match_column(cols, ["serial number", "serial_number", "ticket_id", "ticket_number", "ticketid", "barcode", "access id", "access_id"]) or "Serial Number"
+        date_c = _match_column(cols, ["date", "entry date/time", "entry_date_time", "entry date", "transaction date/time", "transactiondate", "trandate", "datekey"]) or "Date"
+        in_c = _match_column(cols, ["entry date/time", "entry_date_time", "in_time", "entrytime", "entry_time", "intime"]) or ticket_c
+        out_c = _match_column(cols, ["exit date/time", "exit_date_time", "out_time", "exittime", "exit_time", "outtime"]) or ticket_c
+        rev_c = _match_column(cols, ["payment", "gross_revenue", "grossrevenue", "amount", "revenue", "discount amount"]) or "Payment"
+        loc_c = _match_column(cols, ["car park", "carpark", "car_park", "facility", "mall_name", "location_id"]) or "Car Park"
+
+        if "datekey" in date_c.lower():
+            start_k = start_date.strftime("%Y%m%d")
+            end_k = end_date.strftime("%Y%m%d")
+            date_filter = f"CAST(r.[{date_c}] AS VARCHAR(8)) BETWEEN '{start_k}' AND '{end_k}'"
+        else:
+            date_filter = f"CAST(r.[{date_c}] AS DATE) BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}'"
+
+        loc_filter = f"AND CAST(r.[{loc_c}] AS VARCHAR(100)) = '{location_id}'" if location_id else ""
+        pay_filter = f"AND CAST(r.[{rev_c}] AS DECIMAL(18, 2)) > 0" if paid_only else ""
+
+        # Check if DimLocation or DimMalls exists to map Location_ID to Mall Name
+        mall_join = ""
+        mall_select = f"CAST(r.[{loc_c}] AS VARCHAR(100))"
+        if loc_c and any(term in loc_c.lower() for term in ["id", "code"]):
+            for cand in ["dimlocation", "dim_location", "dimmalls", "dimmall", "dim_mall", "malls"]:
+                if cand in table_map:
+                    dim_table = table_map[cand]
+                    dim_cols = self._get_table_columns(dim_table)
+                    dim_id = _match_column(dim_cols, ["location_id", "locationid", "mall_id", "id", "carpark_id"]) or loc_c
+                    dim_nm = _match_column(dim_cols, ["mall_name", "location_name", "locationname", "carpark_name", "name", "facility"])
+                    if dim_nm:
+                        mall_join = f"LEFT JOIN [{self.schema_name}].[{dim_table}] m ON r.[{loc_c}] = m.[{dim_id}]"
+                        mall_select = f"COALESCE(CAST(m.[{dim_nm}] AS VARCHAR(100)), CAST(r.[{loc_c}] AS VARCHAR(100)))"
+                    break
+
+        sql = f"""
+        SELECT 
+            CAST(r.[{ticket_c}] AS VARCHAR(100)) AS [Ticket_Number],
+            CAST(r.[{date_c}] AS DATE) AS [Date],
+            CAST(r.[{in_c}] AS VARCHAR(50)) AS [In_Time],
+            CAST(r.[{out_c}] AS VARCHAR(50)) AS [Out_Time],
+            CAST(r.[{rev_c}] AS DECIMAL(18, 2)) AS [Payment],
+            {mall_select} AS [Mall_Name]
+        FROM [{self.schema_name}].[{parking_table}] r
+        {mall_join}
+        WHERE {date_filter}
+          {loc_filter}
+          {pay_filter};
+        """
+        logger.info(f"Executing Fabric Ticket Details Range SQL:\n{sql}")
+        try:
+            df = self.execute_query(sql)
+        except Exception as e_detail:
+            logger.warning(f"Ticket details range with JOIN failed: {e_detail}. Retrying without JOIN...")
+            sql_fallback = f"""
+            SELECT 
+                CAST(r.[{ticket_c}] AS VARCHAR(100)) AS [Ticket_Number],
+                CAST(r.[{date_c}] AS DATE) AS [Date],
+                CAST(r.[{in_c}] AS VARCHAR(50)) AS [In_Time],
+                CAST(r.[{out_c}] AS VARCHAR(50)) AS [Out_Time],
+                CAST(r.[{rev_c}] AS DECIMAL(18, 2)) AS [Payment],
+                CAST(r.[{loc_c}] AS VARCHAR(100)) AS [Mall_Name]
+            FROM [{self.schema_name}].[{parking_table}] r
+            WHERE {date_filter}
+              {loc_filter}
+              {pay_filter};
             """
             df = self.execute_query(sql_fallback)
 

@@ -1,0 +1,226 @@
+"""
+test_three_way_recon.py - Comprehensive Unit & Integration Tests for 3-Way Reconciliation.
+"""
+
+from __future__ import annotations
+
+import os
+
+# Enable mock mode for fast and deterministic unit testing
+os.environ["MOCK_RECON"] = "true"
+os.environ["MOCK_ODOO"] = "true"
+os.environ["MOCK_SHAREPOINT"] = "true"
+
+import shutil
+import tempfile
+import unittest
+from datetime import date, datetime
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+from starlette.testclient import TestClient
+
+from odoo_reader import OdooReader
+from portal_server import app, engine
+from sharepoint_recon_io import SharePointReconIO
+from skidata_trans_processor import SkiDataTransactionProcessor
+from three_way_recon_engine import ThreeWayReconEngine
+
+
+class TestSkiDataTransactionProcessor(unittest.TestCase):
+    """Tests for SkiData transaction processing and Odoo pre-transformation."""
+
+    def setUp(self):
+        self.sample_data = pd.DataFrame({
+            "Facility": ["Mall 1", "Mall 1", "Mall 1", "Mall 2"],
+            "Car Park": ["CP1", "CP1", "CP1", "CP2"],
+            "Entry Date/Time": ["2026-10-15 10:00:00", "2026-10-15 11:00:00", "2026-10-15 12:00:00", "2026-10-16 09:00:00"],
+            "Exit Date/Time": ["2026-10-15 12:30:00", "2026-10-15 13:00:00", "2026-10-15 14:00:00", "2026-10-16 11:00:00"],
+            "Serial Number": ["TKT1001", "TKT1002", "TKT1001", "TKT1003"],  # TKT1001 is duplicate
+            "Payment": [40.0, 0.0, 40.0, 15.0],  # TKT1002 is 0 payment
+            "Extra Column": ["junk1", "junk2", "junk3", "junk4"],
+        })
+
+    def test_transform_for_odoo_comparison(self):
+        """Verifies Payment > 0 filtering and intra-file deduplication."""
+        transformed = SkiDataTransactionProcessor.transform_for_odoo_comparison(self.sample_data)
+
+        # 1. Zero payment ticket TKT1002 must be removed
+        self.assertNotIn("TKT1002", transformed["Ticket_Number"].values)
+
+        # 2. Duplicate TKT1001 must be deduplicated to exactly 1 record
+        tkt1001_count = (transformed["Ticket_Number"] == "TKT1001").sum()
+        self.assertEqual(tkt1001_count, 1)
+
+        # 3. Required columns must be present
+        self.assertIn("Ticket_Number", transformed.columns)
+        self.assertIn("Date", transformed.columns)
+        self.assertIn("Payment", transformed.columns)
+
+        # 4. Total tickets remaining should be 2 (TKT1001 and TKT1003)
+        self.assertEqual(len(transformed), 2)
+
+    def test_prepare_for_fabric_comparison(self):
+        """Verifies Fabric preparation maintains all valid records."""
+        prepared = SkiDataTransactionProcessor.prepare_for_fabric_comparison(self.sample_data)
+        self.assertEqual(len(prepared), 4)
+        self.assertIn("Ticket_Number", prepared.columns)
+        self.assertIn("Date", prepared.columns)
+
+
+class TestThreeWayReconEngine(unittest.TestCase):
+    """Tests for core 3-way reconciliation logic."""
+
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp()
+        self.engine = ThreeWayReconEngine(mock_mode=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_compare_datasets_perfect_match(self):
+        """Tests that identical datasets yield 100% parity."""
+        df_a = pd.DataFrame({
+            "Ticket_Number": ["T1", "T2", "T3"],
+            "Date": ["2026-10-15", "2026-10-15", "2026-10-16"],
+            "Payment": [10.0, 20.0, 30.0],
+        })
+        df_b = df_a.copy()
+
+        res = ThreeWayReconEngine._compare_datasets(df_a, df_b, "SystemA", "SystemB")
+
+        summary = res["summary"]
+        self.assertEqual(summary["total_ticket_variance"], 0)
+        self.assertEqual(summary["total_revenue_variance"], 0.0)
+        self.assertEqual(summary["parity_percentage"], 100.0)
+        self.assertEqual(len(res["missing_in_b"]), 0)
+        self.assertEqual(len(res["missing_in_a"]), 0)
+
+    def test_compare_datasets_with_variance(self):
+        """Tests that missing tickets and revenue variance are properly isolated."""
+        df_a = pd.DataFrame({
+            "Ticket_Number": ["T1", "T2", "T3"],
+            "Date": ["2026-10-15", "2026-10-15", "2026-10-16"],
+            "Payment": [10.0, 20.0, 30.0],
+        })
+        df_b = pd.DataFrame({
+            "Ticket_Number": ["T1", "T2", "T4"],  # T3 missing, T4 extra
+            "Date": ["2026-10-15", "2026-10-15", "2026-10-16"],
+            "Payment": [10.0, 20.0, 25.0],
+        })
+
+        res = ThreeWayReconEngine._compare_datasets(df_a, df_b, "SkiData", "Odoo")
+
+        # Missing in B (Odoo) should be T3
+        missing_b_tickets = res["missing_in_b"]["Ticket_Number"].tolist()
+        self.assertIn("T3", missing_b_tickets)
+
+        # Missing in A (SkiData) should be T4
+        missing_a_tickets = res["missing_in_a"]["Ticket_Number"].tolist()
+        self.assertIn("T4", missing_a_tickets)
+
+    def test_fabric_vs_odoo_filtering_logic(self):
+        """Verifies that free exits in Fabric are excluded when comparing with Odoo."""
+        df_fabric_mock = pd.DataFrame({
+            "Ticket_Number": ["T1", "T2", "T3_FREE", "T1"],  # T1 duplicate, T3_FREE is 0 payment
+            "Date": ["2026-10-15", "2026-10-15", "2026-10-15", "2026-10-15"],
+            "Payment": [40.0, 20.0, 0.0, 40.0],
+        })
+        df_odoo_mock = pd.DataFrame({
+            "Ticket_Number": ["T1", "T2"],
+            "Date": ["2026-10-15", "2026-10-15"],
+            "Payment": [40.0, 20.0],
+        })
+
+        # Apply transformation
+        df_fabric_odoo = (
+            df_fabric_mock[df_fabric_mock["Payment"] > 0]
+            .drop_duplicates(subset=["Ticket_Number"], keep="last")
+            .reset_index(drop=True)
+        )
+
+        res = ThreeWayReconEngine._compare_datasets(df_fabric_odoo, df_odoo_mock, "Fabric", "Odoo")
+        self.assertEqual(res["summary"]["parity_percentage"], 100.0)
+        self.assertEqual(res["summary"]["total_ticket_variance"], 0)
+        self.assertEqual(len(res["missing_in_b"]), 0)
+        self.assertEqual(len(res["missing_in_a"]), 0)
+
+    def test_run_daily_15days_recon(self):
+        """Tests execution of automated 15-day rolling reconciliation."""
+        result = self.engine.run_daily_15days_recon(
+            days=5,
+            target_end_date=date(2026, 10, 15),
+            output_dir=self.test_dir,
+        )
+
+        self.assertEqual(result["mode"], "daily_15days")
+        self.assertIn("skidata_vs_odoo", result["comparisons"])
+        self.assertIn("skidata_vs_fabric", result["comparisons"])
+        self.assertIn("fabric_vs_odoo", result["comparisons"])
+
+        # Check excel output file was created
+        report_path = os.path.join(self.test_dir, result["report_file"])
+        self.assertTrue(os.path.exists(report_path))
+
+    def test_run_monthly_recon(self):
+        """Tests execution of historical monthly reconciliation."""
+        result = self.engine.run_monthly_recon(
+            year_month="2026-10",
+            recon_mode="all",
+            output_dir=self.test_dir,
+        )
+
+        self.assertEqual(result["mode"], "monthly")
+        self.assertEqual(result["month"], "2026-10")
+        self.assertIn("skidata_vs_odoo", result["comparisons"])
+        self.assertIn("skidata_vs_fabric", result["comparisons"])
+        self.assertIn("fabric_vs_odoo", result["comparisons"])
+
+        report_path = os.path.join(self.test_dir, result["report_file"])
+        self.assertTrue(os.path.exists(report_path))
+
+
+class TestPortalApiEndpoints(unittest.TestCase):
+    """Tests for FastAPI Portal server endpoints."""
+
+    def setUp(self):
+        # Configure client with mock engine
+        engine.mock_mode = True
+        engine.odoo.mock_mode = True
+        engine.fabric.mock_mode = True
+        engine.sharepoint.mock_mode = True
+        self.client = TestClient(app)
+
+    def test_health_endpoint(self):
+        response = self.client.get("/api/health")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["status"], "healthy")
+
+    def test_daily_recon_endpoint(self):
+        response = self.client.get("/api/daily-recon?refresh=true")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["mode"], "daily_15days")
+        self.assertIn("comparisons", data)
+
+    def test_monthly_recon_endpoint(self):
+        response = self.client.post(
+            "/api/monthly-recon",
+            json={"month": "2026-10", "recon_mode": "all"},
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["mode"], "monthly")
+        self.assertEqual(data["month"], "2026-10")
+        self.assertIn("comparisons", data)
+
+    def test_recon_input_files_endpoint(self):
+        response = self.client.get("/api/recon-input-files")
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["folder"], "Recon_Input")
+
+
+if __name__ == "__main__":
+    unittest.main()
