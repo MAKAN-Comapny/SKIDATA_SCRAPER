@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Makan Parking - 3-Way Reconciliation Hub</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="header-left">
+        <div class="logo-badge">MP</div>
+        <div>
+          <h1>Makan Parking - Reconciliation Hub</h1>
+          <p class="subtitle">3-Way Parity Monitor: SkiData ⟷ Live Odoo ERP ⟷ Microsoft Fabric</p>
+        </div>
+      </div>
+      <div class="header-right">
+        <span class="status-pill live-pill"><span class="dot"></span> Live Sync</span>
+        <button id="refreshDailyBtn" class="btn btn-secondary">🔄 Refresh Daily</button>
+      </div>
+    </header>
+
+    <!-- TOP SECTION: AUTOMATED DAILY RECONCILIATION -->
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <h2>Automated Daily Reconciliation (15-Day Rolling)</h2>
+          <p class="section-desc">Automated cron parity checks comparing SharePoint (Ski Data 5), Live Odoo API, and Fabric Warehouse</p>
+        </div>
+        <span id="dailySyncTime" class="sync-timestamp">Loading latest sync...</span>
+      </div>
+
+      <!-- 3 Accordion Dropdowns -->
+      <div class="accordions-container">
+
+        <!-- Accordion 1: SkiData vs Odoo -->
+        <div class="accordion-item" id="accordionSkidataOdoo">
+          <div class="accordion-header" onclick="toggleAccordion('skidataOdoo')">
+            <div class="acc-title-group">
+              <span class="acc-icon">🚗</span>
+              <div>
+                <h3>SkiData vs. Live Odoo ERP</h3>
+                <span class="acc-desc">Transformed SkiData Parking Tickets vs. Posted & Paid Odoo Invoices</span>
+              </div>
+            </div>
+            <div class="acc-metrics" id="metricsSkidataOdoo">
+              <span class="badge badge-loading">Loading...</span>
+            </div>
+            <span class="acc-chevron">▼</span>
+          </div>
+          <div class="accordion-body" id="bodySkidataOdoo">
+            <div class="kpi-grid" id="kpiSkidataOdoo"></div>
+            <div class="table-wrapper">
+              <table class="recon-table" id="tableSkidataOdoo">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>SkiData Tickets</th>
+                    <th>Odoo Invoices</th>
+                    <th>Diff (Tickets)</th>
+                    <th>SkiData SAR</th>
+                    <th>Odoo SAR</th>
+                    <th>Diff (SAR)</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td colspan="8" class="text-center">Loading daily matrix...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <!-- Missing tickets drilldown -->
+            <div class="drilldown-box" id="drilldownSkidataOdoo" style="display:none;">
+              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <p class="drilldown-desc">The following ticket sequences were detected in one system but missing in the other:</p>
+              <div class="tickets-tag-cloud" id="tagsSkidataOdoo"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Accordion 2: SkiData vs Fabric -->
+        <div class="accordion-item" id="accordionSkidataFabric">
+          <div class="accordion-header" onclick="toggleAccordion('skidataFabric')">
+            <div class="acc-title-group">
+              <span class="acc-icon">📊</span>
+              <div>
+                <h3>SkiData vs. Microsoft Fabric</h3>
+                <span class="acc-desc">Raw Scraper Exports (Ski Data 5) vs. Fabric FactParking / FactRevenue</span>
+              </div>
+            </div>
+            <div class="acc-metrics" id="metricsSkidataFabric">
+              <span class="badge badge-loading">Loading...</span>
+            </div>
+            <span class="acc-chevron">▼</span>
+          </div>
+          <div class="accordion-body" id="bodySkidataFabric">
+            <div class="kpi-grid" id="kpiSkidataFabric"></div>
+            <div class="table-wrapper">
+              <table class="recon-table" id="tableSkidataFabric">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>SkiData Tickets</th>
+                    <th>Fabric Tickets</th>
+                    <th>Diff (Tickets)</th>
+                    <th>SkiData SAR</th>
+                    <th>Fabric SAR</th>
+                    <th>Diff (SAR)</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td colspan="8" class="text-center">Loading daily matrix...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="drilldown-box" id="drilldownSkidataFabric" style="display:none;">
+              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <p class="drilldown-desc">Tickets present in SkiData but missing in Microsoft Fabric:</p>
+              <div class="tickets-tag-cloud" id="tagsSkidataFabric"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Accordion 3: Fabric vs Odoo -->
+        <div class="accordion-item" id="accordionFabricOdoo">
+          <div class="accordion-header" onclick="toggleAccordion('fabricOdoo')">
+            <div class="acc-title-group">
+              <span class="acc-icon">💼</span>
+              <div>
+                <h3>Microsoft Fabric vs. Live Odoo ERP</h3>
+                <span class="acc-desc">Analytics Lakehouse Data vs. Financial Accounting Invoices</span>
+              </div>
+            </div>
+            <div class="acc-metrics" id="metricsFabricOdoo">
+              <span class="badge badge-loading">Loading...</span>
+            </div>
+            <span class="acc-chevron">▼</span>
+          </div>
+          <div class="accordion-body" id="bodyFabricOdoo">
+            <div class="kpi-grid" id="kpiFabricOdoo"></div>
+            <div class="table-wrapper">
+              <table class="recon-table" id="tableFabricOdoo">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Fabric Tickets</th>
+                    <th>Odoo Invoices</th>
+                    <th>Diff (Tickets)</th>
+                    <th>Fabric SAR</th>
+                    <th>Odoo SAR</th>
+                    <th>Diff (SAR)</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td colspan="8" class="text-center">Loading daily matrix...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="drilldown-box" id="drilldownFabricOdoo" style="display:none;">
+              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <p class="drilldown-desc">Tickets present in Fabric but missing in Odoo ERP:</p>
+              <div class="tickets-tag-cloud" id="tagsFabricOdoo"></div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- BOTTOM SECTION: ON-DEMAND MONTHLY RECONCILIATION -->
+    <section class="section-card">
+      <div class="section-header">
+        <div>
+          <h2>On-Demand Monthly Reconciliation</h2>
+          <p class="section-desc">Select a historical month to reconcile. Reads SkiData from SharePoint <code>Recon_Input</code>, Odoo via API, and Fabric Lakehouse.</p>
+        </div>
+      </div>
+
+      <div class="monthly-controls-panel">
+        <div class="control-group">
+          <label for="monthSelect">Target Month:</label>
+          <select id="monthSelect" class="form-select">
+            <option value="2026-10">October 2026</option>
+            <option value="2026-09">September 2026</option>
+            <option value="2026-08">August 2026</option>
+            <option value="2026-11">November 2026</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label for="reconTypeSelect">Database Comparison:</label>
+          <select id="reconTypeSelect" class="form-select">
+            <option value="all">All 3 (SkiData ⟷ Odoo ⟷ Fabric)</option>
+            <option value="skidata_vs_odoo">SkiData vs. Live Odoo ERP</option>
+            <option value="skidata_vs_fabric">SkiData vs. Microsoft Fabric</option>
+            <option value="fabric_vs_odoo">Microsoft Fabric vs. Live Odoo</option>
+          </select>
+        </div>
+
+        <div class="control-actions">
+          <button id="runMonthlyBtn" class="btn btn-primary" onclick="runMonthlyRecon()">
+            <span class="btn-text">▶ Run Monthly Reconciliation</span>
+            <span class="btn-spinner" style="display:none;"></span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Monthly Results Display -->
+      <div id="monthlyResultsContainer" style="display:none; margin-top: 24px;">
+        <div class="result-banner" id="monthlyResultBanner">
+          <div class="banner-content">
+            <h3 id="bannerTitle">Monthly Audit Complete</h3>
+            <p id="bannerSub">Summary of findings across the selected month</p>
+          </div>
+          <div class="banner-badge" id="sharepointUploadBadge">
+            📁 Audit Excel uploaded to SharePoint: <strong>Recon_Output(Daily + Monthly)</strong>
+          </div>
+        </div>
+
+        <div id="monthlyComparisonsWrapper"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

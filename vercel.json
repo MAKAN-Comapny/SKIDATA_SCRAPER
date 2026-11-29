@@ -2,13 +2,8 @@
   "version": 2,
   "cleanUrls": true,
   "rewrites": [
-    { "source": "/api/execute", "destination": "/api/execute.js" },
-    { "source": "/api/monthly-recon", "destination": "/api/execute.js" },
-    { "source": "/api/status", "destination": "/api/status.js" },
-    { "source": "/api/daily-recon", "destination": "/api/status.js" },
-    { "source": "/api/(.*)", "destination": "/api/$1" },
-    { "source": "/style.css", "destination": "/portal/style.css" },
-    { "source": "/app.js", "destination": "/portal/app.js" },
-    { "source": "/(.*)", "destination": "/portal/index.html" }
+    { "source": "/api/monthly-recon", "destination": "/api/execute" },
+    { "source": "/api/daily-recon", "destination": "/api/status" },
+    { "source": "/api/(.*)", "destination": "/api/$1" }
   ]
 }
