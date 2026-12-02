@@ -144,16 +144,20 @@ def main() -> int:
                     f"{lr['performance_status']}"
                 )
             if loc_comp.get("has_alert"):
+                os.makedirs(args.output_dir, exist_ok=True)
                 preview_html = os.path.join(
                     args.output_dir,
                     f"Location_Deviation_Alert_{loc_comp.get('target_date', 'latest')}.html",
                 )
-                dispatch_location_deviation_alert(
-                    loc_comp=loc_comp,
-                    attachment_path=result.get("report_path"),
-                    dry_run=args.dry_run,
-                    output_html_path=preview_html,
-                )
+                try:
+                    dispatch_location_deviation_alert(
+                        loc_comp=loc_comp,
+                        attachment_path=result.get("report_path"),
+                        dry_run=args.dry_run,
+                        output_html_path=preview_html,
+                    )
+                except Exception as exc_mail:
+                    logger.warning(f"Location deviation email dispatch failed cleanly: {exc_mail}")
 
     elif args.mode == "monthly":
         if not args.month:
@@ -180,7 +184,6 @@ def main() -> int:
             )
 
     # Save JSON summary report for Vercel Portal consumption
-    import os
     os.makedirs(args.output_dir, exist_ok=True)
     json_path = os.path.join(args.output_dir, "latest_recon_result.json")
     with open(json_path, "w", encoding="utf-8") as f:

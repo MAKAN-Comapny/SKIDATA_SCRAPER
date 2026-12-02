@@ -73,7 +73,7 @@ class OdooReader:
         self.mock_mode = mock_mode or os.getenv("MOCK_ODOO", "").lower() in ("true", "1", "yes")
 
     def fetch_invoices_for_date_range(
-        self, from_date: date, to_date: date, limit: int = 500
+        self, from_date: date, to_date: date, limit: int = 2000
     ) -> pd.DataFrame:
         """
         Fetches all posted and paid invoices between from_date and to_date.

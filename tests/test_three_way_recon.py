@@ -231,6 +231,73 @@ class TestThreeWayReconEngine(unittest.TestCase):
         self.assertEqual(resolve_mall_from_ticket_sequence("33072020105027000043426"), "03 - Arab Mall Jeddah")
         self.assertEqual(resolve_mall_from_ticket_sequence("33072020105029000043426"), "02 - Nakheel Mall Dammam")
 
+    def test_cli_runner_daily_with_alert_end_to_end(self):
+        """Regression test: run_three_way_reconcile.main() succeeds with has_alert=True (catches UnboundLocalError)."""
+        import sys
+        import run_three_way_reconcile
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "run_three_way_reconcile.py",
+                "--mode",
+                "daily",
+                "--days",
+                "5",
+                "--output-dir",
+                self.test_dir,
+                "--mock",
+                "--dry-run",
+            ],
+        ):
+            with patch.object(
+                ThreeWayReconEngine,
+                "compare_current_vs_past_by_location",
+                return_value={
+                    "title": "Compare Current vs Past Tickets by Location",
+                    "target_date": "2026-12-01",
+                    "target_weekday": "Tuesday",
+                    "past_dates": {
+                        "week_1": "2026-11-24",
+                        "week_2": "2026-11-17",
+                        "week_3": "2026-11-10",
+                    },
+                    "threshold_pct": 5.0,
+                    "flagged_count": 1,
+                    "flagged_malls": ["01 - The View Mall Riyadh"],
+                    "total_flagged": True,
+                    "has_alert": True,
+                    "rows": [
+                        {
+                            "mall_name": "01 - The View Mall Riyadh",
+                            "is_total": False,
+                            "current_tickets": 100,
+                            "current_revenue": 1000.0,
+                            "week1_tickets": 500,
+                            "week1_revenue": 5000.0,
+                            "week2_tickets": 500,
+                            "week2_revenue": 5000.0,
+                            "week3_tickets": 500,
+                            "week3_revenue": 5000.0,
+                            "avg_3w_tickets": 500.0,
+                            "avg_3w_revenue": 5000.0,
+                            "diff_tickets": -400.0,
+                            "diff_revenue": -4000.0,
+                            "ticket_deviation_pct": -80.0,
+                            "revenue_deviation_pct": -80.0,
+                            "is_flagged": True,
+                            "performance_status": "FLAGGED DROP (-80.0%)",
+                        }
+                    ],
+                },
+            ):
+                rc = run_three_way_reconcile.main()
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.test_dir, "latest_recon_result.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.test_dir, "Location_Deviation_Alert_2026-12-01.html")))
+
     def test_run_monthly_recon(self):
         """Tests execution of historical monthly reconciliation."""
         result = self.engine.run_monthly_recon(

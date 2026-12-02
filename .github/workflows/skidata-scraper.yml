@@ -102,6 +102,7 @@ jobs:
           pip install pyodbc pymssql msal azure-identity
 
       - name: Install Playwright browsers
+        if: ${{ inputs.mode == 'daily' || inputs.mode == 'historical' || inputs.mode == 'scrape-only' || inputs.source == 'scrape' }}
         run: playwright install --with-deps chromium
 
       - name: Run Pipeline

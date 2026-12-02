@@ -329,8 +329,17 @@ def send_email_via_graph(
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
-    res = requests.post(send_url, headers=headers, json={"message": message_payload, "saveToSentItems": "false"}, timeout=45)
-    
+    try:
+        res = requests.post(
+            send_url,
+            headers=headers,
+            json={"message": message_payload, "saveToSentItems": "false"},
+            timeout=45,
+        )
+    except Exception as exc:
+        logger.error(f"Graph API sendMail request exception: {exc}")
+        return False
+
     if res.status_code in (200, 202):
         logger.info(f"Reconciliation email successfully dispatched via Graph API to: {recipients}")
         return True
@@ -369,11 +378,15 @@ def send_email_via_smtp(
         part.add_header("Content-Disposition", f'attachment; filename="{os.path.basename(attachment_path)}"')
         msg.attach(part)
 
-    with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
-        server.starttls()
-        server.login(smtp_user, smtp_pass)
-        server.sendmail(smtp_user, recipients, msg.as_string())
-    
+    try:
+        with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(smtp_user, recipients, msg.as_string())
+    except Exception as exc:
+        logger.error(f"SMTP email dispatch exception: {exc}")
+        return False
+
     logger.info(f"Reconciliation email successfully sent via SMTP to: {recipients}")
     return True
 
