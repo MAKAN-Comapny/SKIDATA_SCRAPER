@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 from starlette.testclient import TestClient
 
+from fabric_reader import _match_column
 from notifier import build_location_comparison_html
 from odoo_reader import OdooReader, resolve_mall_from_ticket_sequence
 from portal_server import app, engine
@@ -91,6 +92,57 @@ class TestSkiDataTransactionProcessor(unittest.TestCase):
                 set(transformed["Mall_Name"].tolist()),
                 {"01 - The View Mall Riyadh", "03 - Arab Mall Jeddah"},
             )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_transaction_date_prioritized_over_exit_and_entry(self):
+        """Midnight-crossing tickets must align to Transaction Date/Time (matching Odoo & Fabric)."""
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            xlsx_path = os.path.join(tmp_dir, "midnight_test.xlsx")
+            df_in = pd.DataFrame({
+                "Car Park": ["View Mall", "Mall of Arabia"],
+                "Entry Date/Time": ["2026-11-26 20:00:00", "2026-11-26 21:00:00"],
+                "Exit Date/Time": ["2026-11-27 00:05:00", "2026-11-26 23:59:00"],
+                "Transaction Date/Time": ["2026-11-26 23:58:00", "2026-11-27 00:02:00"],
+                "Serial Number": ["3307202010502400001", "3307202010502700002"],
+                "Payment": [20.0, 10.0],
+            })
+            df_in.to_excel(xlsx_path, index=False)
+
+            loaded = SkiDataTransactionProcessor.load_transactions_file(xlsx_path)
+            transformed = SkiDataTransactionProcessor.transform_for_odoo_comparison(loaded)
+            dates_by_tkt = dict(zip(transformed["Ticket_Number"], transformed["Date"]))
+            self.assertEqual(dates_by_tkt["3307202010502400001"], "2026-11-26")
+            self.assertEqual(dates_by_tkt["3307202010502700002"], "2026-11-27")
+
+            # Verify FabricReader picks Transaction_Date_Time over Entry_Date_Time
+            fact_cols = [
+                "Entry_Date_Time",
+                "Exit_Date_Time",
+                "Serial_Number",
+                "Payment",
+                "Transaction_Date_Time",
+                "datekey",
+            ]
+            chosen = _match_column(
+                fact_cols,
+                [
+                    "date",
+                    "transaction date/time",
+                    "transaction_date_time",
+                    "transactiondate",
+                    "trandate",
+                    "exit date/time",
+                    "exit_date_time",
+                    "exit date",
+                    "datekey",
+                    "entry date/time",
+                    "entry_date_time",
+                    "entry date",
+                ],
+            )
+            self.assertEqual(chosen, "Transaction_Date_Time")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

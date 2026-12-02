@@ -32,6 +32,7 @@ TRANSACTION_COLUMNS = [
     "Exit Device",
     "Entry Date/Time",
     "Exit Date/Time",
+    "Transaction Date/Time",
     "Duration",
     "Serial Number",
     "Payment",
@@ -90,6 +91,12 @@ class SkiDataTransactionProcessor:
                 "ticket_sequence",
                 "ticketnumber",
                 "barcode",
+            ],
+            "Transaction Date/Time": [
+                "transactiondatetime",
+                "transaction_date_time",
+                "transactiondate",
+                "trandate",
             ],
             "Exit Date/Time": [
                 "exitdatetime",
@@ -171,9 +178,11 @@ class SkiDataTransactionProcessor:
         else:
             df["Payment"] = 0.0
 
-        # 5. Extract Date
+        # 5. Extract Date (prioritize Transaction Date/Time to match Odoo Invoice/Bill Date & Fabric)
         date_series = None
-        if "Exit Date/Time" in df.columns:
+        if "Transaction Date/Time" in df.columns:
+            date_series = pd.to_datetime(df["Transaction Date/Time"], errors="coerce").dt.date
+        if (date_series is None or date_series.isna().all()) and "Exit Date/Time" in df.columns:
             date_series = pd.to_datetime(df["Exit Date/Time"], errors="coerce").dt.date
         if (date_series is None or date_series.isna().all()) and "Entry Date/Time" in df.columns:
             date_series = pd.to_datetime(df["Entry Date/Time"], errors="coerce").dt.date
@@ -242,6 +251,8 @@ class SkiDataTransactionProcessor:
 
         if "Date" in df_dedup.columns:
             out["Date"] = df_dedup["Date"].astype(str)
+        elif "Transaction Date/Time" in df_dedup.columns:
+            out["Date"] = pd.to_datetime(df_dedup["Transaction Date/Time"], errors="coerce").dt.date.astype(str)
         elif "Exit Date/Time" in df_dedup.columns:
             out["Date"] = pd.to_datetime(df_dedup["Exit Date/Time"], errors="coerce").dt.date.astype(str)
         elif "Entry Date/Time" in df_dedup.columns:
@@ -275,6 +286,8 @@ class SkiDataTransactionProcessor:
 
         if "Date" in df_clean.columns:
             out["Date"] = df_clean["Date"].astype(str)
+        elif "Transaction Date/Time" in df_clean.columns:
+            out["Date"] = pd.to_datetime(df_clean["Transaction Date/Time"], errors="coerce").dt.date.astype(str)
         elif "Exit Date/Time" in df_clean.columns:
             out["Date"] = pd.to_datetime(df_clean["Exit Date/Time"], errors="coerce").dt.date.astype(str)
         elif "Entry Date/Time" in df_clean.columns:

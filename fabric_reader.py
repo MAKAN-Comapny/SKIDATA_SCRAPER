@@ -443,10 +443,11 @@ class FabricReader:
 
         cols = self._get_table_columns(revenue_table)
 
-        # 1. Resolve Date Column
+        # 1. Resolve Date Column (prioritize transaction/exit/calendar date over entry timestamp)
         date_c = _match_column(cols, [
-            "date", "transactiondate", "transaction_date", "trandate", 
-            "datekey", "entry_date_time", "entry_datetime", "created_at"
+            "date", "transaction_date_time", "transactiondate", "transaction_date", "trandate",
+            "exit_date_time", "exit_datetime", "datekey",
+            "entry_date_time", "entry_datetime", "created_at"
         ])
         if date_c:
             if "datekey" in date_c.lower():
@@ -567,7 +568,7 @@ class FabricReader:
         cols = self._get_table_columns(parking_table)
 
         ticket_c = _match_column(cols, ["serial number", "serial_number", "ticket_id", "ticket_number", "ticketid", "barcode", "access id", "access_id"]) or "Serial Number"
-        date_c = _match_column(cols, ["date", "entry date/time", "entry_date_time", "entry date", "transaction date/time", "transactiondate", "trandate", "datekey"]) or "Date"
+        date_c = _match_column(cols, ["date", "transaction date/time", "transaction_date_time", "transactiondate", "trandate", "exit date/time", "exit_date_time", "exit date", "datekey", "entry date/time", "entry_date_time", "entry date"]) or "Date"
         in_c = _match_column(cols, ["entry date/time", "entry_date_time", "in_time", "entrytime", "entry_time", "intime"]) or ticket_c
         out_c = _match_column(cols, ["exit date/time", "exit_date_time", "out_time", "exittime", "exit_time", "outtime"]) or ticket_c
         rev_c = _match_column(cols, ["payment", "gross_revenue", "grossrevenue", "amount", "revenue", "discount amount"]) or "Payment"
@@ -664,7 +665,7 @@ class FabricReader:
         cols = self._get_table_columns(parking_table)
 
         ticket_c = _match_column(cols, ["serial number", "serial_number", "ticket_id", "ticket_number", "ticketid", "barcode", "access id", "access_id"]) or "Serial Number"
-        date_c = _match_column(cols, ["date", "entry date/time", "entry_date_time", "entry date", "transaction date/time", "transactiondate", "trandate", "datekey"]) or "Date"
+        date_c = _match_column(cols, ["date", "transaction date/time", "transaction_date_time", "transactiondate", "trandate", "exit date/time", "exit_date_time", "exit date", "datekey", "entry date/time", "entry_date_time", "entry date"]) or "Date"
         in_c = _match_column(cols, ["entry date/time", "entry_date_time", "in_time", "entrytime", "entry_time", "intime"]) or ticket_c
         out_c = _match_column(cols, ["exit date/time", "exit_date_time", "out_time", "exittime", "exit_time", "outtime"]) or ticket_c
         rev_c = _match_column(cols, ["payment", "gross_revenue", "grossrevenue", "amount", "revenue", "discount amount"]) or "Payment"
