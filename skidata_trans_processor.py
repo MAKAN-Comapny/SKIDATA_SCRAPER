@@ -81,22 +81,76 @@ class SkiDataTransactionProcessor:
 
         logger.info(f"Loaded {len(df):,} raw transaction rows.")
 
-        # 2. Standardize column names (case/space insensitive)
-        col_map = {}
+        # 2. Standardize column names (case/space insensitive) without creating duplicate labels
+        alias_priority = {
+            "Serial Number": [
+                "serialnumber",
+                "serial_number",
+                "ticketsequence",
+                "ticket_sequence",
+                "ticketnumber",
+                "barcode",
+            ],
+            "Exit Date/Time": [
+                "exitdatetime",
+                "exit_datetime",
+                "exitdate",
+                "outtime",
+                "out_time",
+            ],
+            "Entry Date/Time": [
+                "entrydatetime",
+                "entry_datetime",
+                "entrydate",
+                "intime",
+                "in_time",
+            ],
+            "Payment": [
+                "payment",
+                "paymentamount",
+                "amount",
+                "grossrevenue",
+                "gross_revenue",
+                "total",
+            ],
+            "Car Park": [
+                "carpark",
+                "car_park",
+                "facility",
+                "location",
+                "mall",
+            ],
+        }
+
+        norm_to_cols: Dict[str, List[str]] = {}
         for c in df.columns:
             norm = re.sub(r"[^a-z0-9]", "", str(c).lower())
-            if norm in ("serialnumber", "serial_number", "ticketsequence", "ticket_sequence", "ticketnumber", "barcode"):
-                col_map[c] = "Serial Number"
-            elif norm in ("exitdatetime", "exitdate", "exit_datetime", "outtime", "out_time"):
-                col_map[c] = "Exit Date/Time"
-            elif norm in ("entrydatetime", "entrydate", "entry_datetime", "intime", "in_time"):
-                col_map[c] = "Entry Date/Time"
-            elif norm in ("payment", "paymentamount", "amount", "grossrevenue", "gross_revenue", "total"):
-                col_map[c] = "Payment"
-            elif norm in ("carpark", "car_park", "facility", "location", "mall"):
-                col_map[c] = "Car Park"
+            norm_to_cols.setdefault(norm, []).append(c)
 
-        df = df.rename(columns=col_map)
+        col_map = {}
+        cols_to_drop = []
+        for target_col, priorities in alias_priority.items():
+            chosen_col = None
+            matching_cols: List[str] = []
+            for p in priorities:
+                if p in norm_to_cols:
+                    for orig_col in norm_to_cols[p]:
+                        if orig_col not in matching_cols:
+                            matching_cols.append(orig_col)
+            if matching_cols:
+                chosen_col = matching_cols[0]
+                if chosen_col != target_col:
+                    col_map[chosen_col] = target_col
+                for extra_col in matching_cols[1:]:
+                    if extra_col != chosen_col:
+                        cols_to_drop.append(extra_col)
+
+        if cols_to_drop:
+            df = df.drop(columns=cols_to_drop, errors="ignore")
+        if col_map:
+            df = df.rename(columns=col_map)
+        # Final safeguard against duplicate column headers in malformed Excel sheets
+        df = df.loc[:, ~df.columns.duplicated(keep="first")].copy()
 
         # 3. Clean Serial Number
         if "Serial Number" in df.columns:
@@ -147,13 +201,18 @@ class SkiDataTransactionProcessor:
         """
         logger.info("Applying Odoo Transformation rules (Payment > 0 & Deduplication)...")
 
-        # Step 1: Keep non-zero payment
-        df_paid = df_raw[df_raw["Payment"] > 0].copy()
-        logger.info(f"Filtered {len(df_raw):,} raw rows -> {len(df_paid):,} non-zero payment rows.")
+        # Step 1: Deduplicate columns defensively & keep non-zero payment
+        df_clean = df_raw.loc[:, ~df_raw.columns.duplicated(keep="first")].copy()
+        df_paid = df_clean[df_clean["Payment"] > 0].copy()
+        logger.info(f"Filtered {len(df_clean):,} raw rows -> {len(df_paid):,} non-zero payment rows.")
 
         # Step 2: Deduplicate on Serial Number (Ticket Sequence), keep last
         before_dedup = len(df_paid)
-        df_dedup = df_paid.drop_duplicates(subset=["Serial Number"], keep="last").copy()
+        df_dedup = (
+            df_paid.drop_duplicates(subset=["Serial Number"], keep="last")
+            .reset_index(drop=True)
+            .copy()
+        )
         logger.info(f"Deduplicated by Serial Number: {before_dedup:,} -> {len(df_dedup):,} unique tickets.")
 
         # Step 3: Location / Mall Mapping
@@ -165,9 +224,12 @@ class SkiDataTransactionProcessor:
 
         car_park_col = "Car Park" if "Car Park" in df_dedup.columns else "Facility"
         if car_park_col in df_dedup.columns:
-            df_dedup["Mall_Name"] = df_dedup[car_park_col].apply(_resolve_odoo_mall)
+            col_data = df_dedup[car_park_col]
+            if isinstance(col_data, pd.DataFrame):
+                col_data = col_data.iloc[:, 0]
+            mall_series = col_data.map(_resolve_odoo_mall)
         else:
-            df_dedup["Mall_Name"] = "All Malls"
+            mall_series = pd.Series("All Malls", index=df_dedup.index)
 
         # Standardize output columns
         out = pd.DataFrame()
@@ -191,7 +253,7 @@ class SkiDataTransactionProcessor:
             out["Payment"] = pd.to_numeric(df_dedup["Payment"], errors="coerce").fillna(0.0).astype(float)
         else:
             out["Payment"] = 0.0
-        out["Mall_Name"] = df_dedup["Mall_Name"]
+        out["Mall_Name"] = mall_series
         return out.reset_index(drop=True)
 
     @classmethod
@@ -201,30 +263,34 @@ class SkiDataTransactionProcessor:
           - Retains all transactions.
           - Normalizes Mall Name.
         """
-        car_park_col = "Car Park" if "Car Park" in df_raw.columns else "Facility"
+        df_clean = df_raw.loc[:, ~df_raw.columns.duplicated(keep="first")].reset_index(drop=True).copy()
+        car_park_col = "Car Park" if "Car Park" in df_clean.columns else "Facility"
         out = pd.DataFrame()
-        if "Serial Number" in df_raw.columns:
-            out["Ticket_Number"] = df_raw["Serial Number"]
-        elif "Ticket_Number" in df_raw.columns:
-            out["Ticket_Number"] = df_raw["Ticket_Number"]
+        if "Serial Number" in df_clean.columns:
+            out["Ticket_Number"] = df_clean["Serial Number"]
+        elif "Ticket_Number" in df_clean.columns:
+            out["Ticket_Number"] = df_clean["Ticket_Number"]
         else:
-            out["Ticket_Number"] = df_raw.index.astype(str)
+            out["Ticket_Number"] = df_clean.index.astype(str)
 
-        if "Date" in df_raw.columns:
-            out["Date"] = df_raw["Date"].astype(str)
-        elif "Exit Date/Time" in df_raw.columns:
-            out["Date"] = pd.to_datetime(df_raw["Exit Date/Time"], errors="coerce").dt.date.astype(str)
-        elif "Entry Date/Time" in df_raw.columns:
-            out["Date"] = pd.to_datetime(df_raw["Entry Date/Time"], errors="coerce").dt.date.astype(str)
+        if "Date" in df_clean.columns:
+            out["Date"] = df_clean["Date"].astype(str)
+        elif "Exit Date/Time" in df_clean.columns:
+            out["Date"] = pd.to_datetime(df_clean["Exit Date/Time"], errors="coerce").dt.date.astype(str)
+        elif "Entry Date/Time" in df_clean.columns:
+            out["Date"] = pd.to_datetime(df_clean["Entry Date/Time"], errors="coerce").dt.date.astype(str)
         else:
             out["Date"] = str(date.today())
 
-        if "Payment" in df_raw.columns:
-            out["Payment"] = pd.to_numeric(df_raw["Payment"], errors="coerce").fillna(0.0).astype(float)
+        if "Payment" in df_clean.columns:
+            out["Payment"] = pd.to_numeric(df_clean["Payment"], errors="coerce").fillna(0.0).astype(float)
         else:
             out["Payment"] = 0.0
-        if car_park_col in df_raw.columns:
-            out["Mall_Name"] = df_raw[car_park_col].apply(normalize_mall_name)
+        if car_park_col in df_clean.columns:
+            col_data = df_clean[car_park_col]
+            if isinstance(col_data, pd.DataFrame):
+                col_data = col_data.iloc[:, 0]
+            out["Mall_Name"] = col_data.map(normalize_mall_name)
         else:
             out["Mall_Name"] = "All Malls"
         return out.reset_index(drop=True)

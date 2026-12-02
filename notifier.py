@@ -420,3 +420,165 @@ def dispatch_reconciliation_report(
         )
 
     return sent
+
+
+def build_location_comparison_html(loc_comp: dict) -> str:
+    """
+    Builds an Outlook-friendly HTML report for 'Compare Current vs Past Tickets by Location',
+    flagging any Mall or Total with deviation > threshold_pct (default 5%) in RED.
+    """
+    t_date = loc_comp.get("target_date", "")
+    t_weekday = loc_comp.get("target_weekday", "")
+    past = loc_comp.get("past_dates", {})
+    w1_date = past.get("week_1", "Week -1")
+    w2_date = past.get("week_2", "Week -2")
+    w3_date = past.get("week_3", "Week -3")
+    threshold = loc_comp.get("threshold_pct", 5.0)
+    has_alert = bool(loc_comp.get("has_alert", False))
+    flagged_count = loc_comp.get("flagged_count", 0)
+    rows = loc_comp.get("rows", [])
+
+    header_color = "#c62828" if has_alert else "#2e7d32"
+    banner_title = (
+        f"🚨 SALES DEVIATION ALERT (&gt; ±{threshold:g}%): {flagged_count} Location(s) Flagged"
+        if has_alert
+        else f"✅ ALL LOCATIONS WITHIN ±{threshold:g}% OF 3-WEEK AVERAGE"
+    )
+
+    table_rows_html = []
+    for r in rows:
+        is_total = bool(r.get("is_total"))
+        is_flagged = bool(r.get("is_flagged"))
+
+        if is_flagged:
+            row_bg = "#ffebee"
+            badge_style = "background-color:#c62828; color:#ffffff; padding:3px 8px; border-radius:4px; font-weight:bold; font-size:11px;"
+            text_color = "color:#b71c1c; font-weight:bold;"
+        else:
+            row_bg = "#f1f8e9" if is_total else "#ffffff"
+            badge_style = "background-color:#e8f5e9; color:#2e7d32; padding:3px 8px; border-radius:4px; font-weight:bold; font-size:11px;"
+            text_color = "color:#2e7d32; font-weight:bold;"
+
+        border_top = "border-top:2px solid #1a237e;" if is_total else "border-bottom:1px solid #e0e0e0;"
+        name_weight = "font-weight:700;" if is_total else "font-weight:600;"
+
+        table_rows_html.append(f"""
+        <tr style="background-color:{row_bg}; {border_top}">
+            <td style="padding:8px; font-size:12px; {name_weight}">{r.get('mall_name', '')}</td>
+            <td style="padding:8px; font-size:12px; text-align:right;">
+                <strong>{int(r.get('current_tickets', 0)):,}</strong><br>
+                <span style="color:#555; font-size:11px;">{float(r.get('current_revenue', 0.0)):,.2f} SAR</span>
+            </td>
+            <td style="padding:8px; font-size:12px; text-align:right;">
+                {int(r.get('week1_tickets', 0)):,}<br>
+                <span style="color:#555; font-size:11px;">{float(r.get('week1_revenue', 0.0)):,.2f} SAR</span>
+            </td>
+            <td style="padding:8px; font-size:12px; text-align:right;">
+                {int(r.get('week2_tickets', 0)):,}<br>
+                <span style="color:#555; font-size:11px;">{float(r.get('week2_revenue', 0.0)):,.2f} SAR</span>
+            </td>
+            <td style="padding:8px; font-size:12px; text-align:right;">
+                {int(r.get('week3_tickets', 0)):,}<br>
+                <span style="color:#555; font-size:11px;">{float(r.get('week3_revenue', 0.0)):,.2f} SAR</span>
+            </td>
+            <td style="padding:8px; font-size:12px; text-align:right;">
+                <strong>{float(r.get('avg_3w_tickets', 0.0)):,.1f}</strong><br>
+                <span style="color:#555; font-size:11px;">{float(r.get('avg_3w_revenue', 0.0)):,.2f} SAR</span>
+            </td>
+            <td style="padding:8px; font-size:12px; text-align:right; {text_color}">
+                {float(r.get('ticket_deviation_pct', 0.0)):+.1f}% (Qty)<br>
+                {float(r.get('revenue_deviation_pct', 0.0)):+.1f}% (SAR)
+            </td>
+            <td style="padding:8px; font-size:12px; text-align:center;">
+                <span style="{badge_style}">{r.get('performance_status', '')}</span>
+            </td>
+        </tr>
+        """)
+
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="background-color:#f4f6f8; font-family:Arial,sans-serif; margin:0; padding:20px;">
+        <div style="max-width:980px; margin:0 auto; background:#ffffff; padding:24px; border-radius:8px; border:1px solid #e0e0e0;">
+            <div style="border-bottom:2px solid {header_color}; padding-bottom:12px; margin-bottom:18px;">
+                <h2 style="margin:0; color:{header_color}; font-size:19px;">{banner_title}</h2>
+                <p style="margin:6px 0 0 0; font-size:13px; color:#444;">
+                    Live Odoo ERP Comparison &bull; Target Date: <strong>{t_date} ({t_weekday})</strong>
+                    vs. Past 3 Same-Weekdays (<strong>{w1_date}</strong>, <strong>{w2_date}</strong>, <strong>{w3_date}</strong>)
+                </p>
+            </div>
+
+            <table style="width:100%; border-collapse:collapse; font-size:12px;">
+                <thead>
+                    <tr style="background-color:#1a237e; color:#ffffff; text-align:left;">
+                        <th style="padding:8px;">Location (Mall)</th>
+                        <th style="padding:8px; text-align:right;">Current ({t_date})</th>
+                        <th style="padding:8px; text-align:right;">Past Wk 1 ({w1_date})</th>
+                        <th style="padding:8px; text-align:right;">Past Wk 2 ({w2_date})</th>
+                        <th style="padding:8px; text-align:right;">Past Wk 3 ({w3_date})</th>
+                        <th style="padding:8px; text-align:right;">3-Week Avg</th>
+                        <th style="padding:8px; text-align:right;">Deviation %</th>
+                        <th style="padding:8px; text-align:center;">Performance</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {''.join(table_rows_html)}
+                </tbody>
+            </table>
+
+            <div style="margin-top:20px; border-top:1px solid #e0e0e0; padding-top:10px; font-size:11px; color:#777; text-align:center;">
+                Threshold: ±{threshold:g}% vs. 3-Week Same-Day Average (Odoo ERP) &bull; Sent to: {', '.join(get_recipients())}
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+
+
+def dispatch_location_deviation_alert(
+    loc_comp: dict,
+    attachment_path: Optional[str] = None,
+    dry_run: bool = False,
+    output_html_path: Optional[str] = None,
+) -> bool:
+    """
+    Sends an email alert if any Mall or Total deviates > threshold_pct (default 5%)
+    from its 3-week same-day average in Odoo ERP.
+    """
+    if not loc_comp or not loc_comp.get("has_alert"):
+        logger.info("All locations & total within ±5% of 3-week average. No deviation email needed.")
+        return False
+
+    recipients = get_recipients()
+    t_date = loc_comp.get("target_date", "")
+    t_weekday = loc_comp.get("target_weekday", "")
+    threshold = loc_comp.get("threshold_pct", 5.0)
+    subject = f"🚨 [ODOO SALES ALERT > {threshold:g}%] Location Deviation on {t_date} ({t_weekday})"
+
+    html_content = build_location_comparison_html(loc_comp)
+
+    if output_html_path:
+        with open(output_html_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        logger.info(f"Location deviation HTML preview saved: {output_html_path}")
+
+    if dry_run:
+        logger.info("DRY-RUN mode enabled: skipping location deviation email dispatch.")
+        return True
+
+    sent = send_email_via_graph(
+        subject=subject,
+        html_body=html_content,
+        recipients=recipients,
+        attachment_path=attachment_path,
+    )
+    if not sent:
+        logger.info("Attempting fallback location deviation email via SMTP...")
+        sent = send_email_via_smtp(
+            subject=subject,
+            html_body=html_content,
+            recipients=recipients,
+            attachment_path=attachment_path,
+        )
+    return sent

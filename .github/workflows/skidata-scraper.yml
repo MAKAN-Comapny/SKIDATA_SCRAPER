@@ -65,6 +65,10 @@ on:
     # External cron (cron-job.org) trigger support
     types: [manual-trigger, reconcile-15days-trigger]
 
+  schedule:
+    # Daily EOD run at 10:00 UTC = 3:30 PM IST (1:00 PM AST) after morning & evening runs
+    - cron: "0 10 * * *"
+
 concurrency:
   group: skidata-scraper
   cancel-in-progress: false
@@ -116,9 +120,20 @@ jobs:
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           SHAREPOINT_SITE_NAME: ${{ secrets.SHAREPOINT_SITE_NAME }}
+          ODOO_API_ENDPOINT: ${{ secrets.ODOO_API_ENDPOINT }}
+          ODOO_API_KEY_HEADER: ${{ secrets.ODOO_API_KEY_HEADER }}
           FABRIC_SCHEMA: "Skidata15"
+          ANOMALY_THRESHOLD_PCT: "5.0"
           RECON_ALERT_RECIPIENTS: "sumit.dhankhar@makan.sa,karim.essam@makan.sa"
         run: |
+          THREE_WAY_EXTRA=""
+          if [ -n "${{ inputs.target_date }}" ]; then
+            THREE_WAY_EXTRA="$THREE_WAY_EXTRA --target-date ${{ inputs.target_date }}"
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            THREE_WAY_EXTRA="$THREE_WAY_EXTRA --dry-run"
+          fi
+
           if [ "${{ inputs.mode }}" = "test-connection" ]; then
             echo "=========================================================="
             echo "QUICK PRE-FLIGHT TEST: FABRIC CONNECTION & SCHEMA INSPECTION"
@@ -139,16 +154,16 @@ jobs:
             echo "RUNNING DAILY SCRAPER ONLY (Ski Data 5)"
             echo "=========================================================="
             python main.py
-          elif [ "${{ inputs.mode }}" = "three-way-recon" ]; then
+          elif [ "${{ inputs.mode }}" = "three-way-recon" ] || [ "${{ github.event_name }}" = "schedule" ]; then
             echo "=========================================================="
             echo "MAKAN PARKING: 3-WAY RECONCILIATION ENGINE"
             echo "Branch: feat/reconcile_15days | Month: ${{ inputs.month }}"
             echo "Mode: ${{ inputs.recon_mode || 'all' }}"
             echo "=========================================================="
             if [ -n "${{ inputs.month }}" ] && [ "${{ inputs.month }}" != "both" ] && [ "${{ inputs.month }}" != "" ]; then
-              python run_three_way_reconcile.py --mode monthly --month "${{ inputs.month }}" --recon-mode "${{ inputs.recon_mode || 'all' }}"
+              python run_three_way_reconcile.py --mode monthly --month "${{ inputs.month }}" --recon-mode "${{ inputs.recon_mode || 'all' }}" $THREE_WAY_EXTRA
             else
-              python run_three_way_reconcile.py --mode daily --days ${{ inputs.days_count || 15 }}
+              python run_three_way_reconcile.py --mode daily --days ${{ inputs.days_count || 15 }} $THREE_WAY_EXTRA
             fi
           else
             echo "=========================================================="
@@ -176,7 +191,7 @@ jobs:
               ARGS="$ARGS --dry-run"
             fi
             python run_reconcile.py $ARGS
-            python run_three_way_reconcile.py --mode daily --days ${{ inputs.days_count || 15 }}
+            python run_three_way_reconcile.py --mode daily --days ${{ inputs.days_count || 15 }} $THREE_WAY_EXTRA
           fi
 
       - name: Archive reconciliation reports

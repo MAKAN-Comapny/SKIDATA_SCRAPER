@@ -20,7 +20,8 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 from starlette.testclient import TestClient
 
-from odoo_reader import OdooReader
+from notifier import build_location_comparison_html
+from odoo_reader import OdooReader, resolve_mall_from_ticket_sequence
 from portal_server import app, engine
 from sharepoint_recon_io import SharePointReconIO
 from skidata_trans_processor import SkiDataTransactionProcessor
@@ -66,6 +67,32 @@ class TestSkiDataTransactionProcessor(unittest.TestCase):
         self.assertEqual(len(prepared), 4)
         self.assertIn("Ticket_Number", prepared.columns)
         self.assertIn("Date", prepared.columns)
+
+    def test_load_transactions_no_duplicate_car_park_columns(self):
+        """Regression test: Excel containing both Facility and Car Park must not fail with duplicate index ValueError."""
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            xlsx_path = os.path.join(tmp_dir, "dup_cols_test.xlsx")
+            df_in = pd.DataFrame({
+                "Facility": ["View Mall", "Alnoor Mall", "Mall of Arabia"],
+                "Car Park": ["View Mall", "Alnoor Mall", "Mall of Arabia"],
+                "Entry Date/Time": ["2026-11-29 10:00:00", "2026-11-29 11:00:00", "2026-11-29 12:00:00"],
+                "Exit Date/Time": ["2026-11-29 12:00:00", "2026-11-29 13:00:00", "2026-11-29 14:00:00"],
+                "Serial Number": ["3307202010502400001", "3307202010502800002", "3307202010502700003"],
+                "Payment": [10.0, 0.0, 20.0],
+            })
+            df_in.to_excel(xlsx_path, index=False)
+
+            loaded = SkiDataTransactionProcessor.load_transactions_file(xlsx_path)
+            self.assertEqual(list(loaded.columns).count("Car Park"), 1)
+            transformed = SkiDataTransactionProcessor.transform_for_odoo_comparison(loaded)
+            self.assertEqual(len(transformed), 2)
+            self.assertEqual(
+                set(transformed["Mall_Name"].tolist()),
+                {"01 - The View Mall Riyadh", "03 - Arab Mall Jeddah"},
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class TestThreeWayReconEngine(unittest.TestCase):
@@ -157,10 +184,52 @@ class TestThreeWayReconEngine(unittest.TestCase):
         self.assertIn("skidata_vs_odoo", result["comparisons"])
         self.assertIn("skidata_vs_fabric", result["comparisons"])
         self.assertIn("fabric_vs_odoo", result["comparisons"])
+        self.assertIn("location_comparison", result)
+        self.assertTrue(len(result["location_comparison"]["rows"]) >= 5)
 
         # Check excel output file was created
         report_path = os.path.join(self.test_dir, result["report_file"])
         self.assertTrue(os.path.exists(report_path))
+
+    def test_location_comparison_flags_over_5_percent(self):
+        """Tests 3-week same-day Odoo comparison by location and >5% red flagging."""
+        t_date = date(2026, 12, 1)
+
+        def _fake_fetch(from_d, to_d, limit=200):
+            d_str = from_d.isoformat()
+            # Week 1, 2, 3 all steady at 100 SAR each for Riyadh & Jeddah
+            if d_str in ("2026-11-24", "2026-11-17", "2026-11-10"):
+                return pd.DataFrame([
+                    {"Ticket_Number": f"3307202010502400{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "01 - The View Mall Riyadh"}
+                    for i in range(10)
+                ] + [
+                    {"Ticket_Number": f"3307202010502700{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "03 - Arab Mall Jeddah"}
+                    for i in range(10)
+                ])
+            # Current day: Riyadh drops 40% (60 SAR vs 100 avg -> FLAGGED), Jeddah steady (100 SAR -> NORMAL)
+            if d_str == "2026-12-01":
+                return pd.DataFrame([
+                    {"Ticket_Number": f"3307202010502400{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "01 - The View Mall Riyadh"}
+                    for i in range(6)
+                ] + [
+                    {"Ticket_Number": f"3307202010502700{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "03 - Arab Mall Jeddah"}
+                    for i in range(10)
+                ])
+            return pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+
+        with patch.object(self.engine.odoo, "fetch_invoices_for_date_range", side_effect=_fake_fetch):
+            comp = self.engine.compare_current_vs_past_by_location(target_date=t_date, threshold_pct=5.0)
+
+        self.assertTrue(comp["has_alert"])
+        self.assertIn("01 - The View Mall Riyadh", comp["flagged_malls"])
+        self.assertNotIn("03 - Arab Mall Jeddah", comp["flagged_malls"])
+        self.assertTrue(comp["total_flagged"])  # Total is 160 vs 200 (-20%)
+
+        html = build_location_comparison_html(comp)
+        self.assertIn("SALES DEVIATION ALERT", html)
+        self.assertIn("#ffebee", html)  # Red flagged row highlighting
+        self.assertEqual(resolve_mall_from_ticket_sequence("33072020105027000043426"), "03 - Arab Mall Jeddah")
+        self.assertEqual(resolve_mall_from_ticket_sequence("33072020105029000043426"), "02 - Nakheel Mall Dammam")
 
     def test_run_monthly_recon(self):
         """Tests execution of historical monthly reconciliation."""
@@ -203,6 +272,7 @@ class TestPortalApiEndpoints(unittest.TestCase):
         data = response.json()
         self.assertEqual(data["mode"], "daily_15days")
         self.assertIn("comparisons", data)
+        self.assertIn("location_comparison", data)
 
     def test_monthly_recon_endpoint(self):
         response = self.client.post(

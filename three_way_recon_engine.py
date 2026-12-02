@@ -16,7 +16,7 @@ import calendar
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -24,11 +24,12 @@ from openpyxl.utils import get_column_letter
 import pandas as pd
 
 from fabric_reader import FabricReader
-from odoo_reader import OdooReader
+from odoo_reader import FACILITY_CODE_TO_MALL, OdooReader, resolve_mall_from_ticket_sequence
 from sharepoint_recon_io import SharePointReconIO
 from skidata_trans_processor import SkiDataTransactionProcessor
 
 logger = logging.getLogger("three_way_recon_engine")
+AST_TIMEZONE = timezone(timedelta(hours=3))
 
 
 class ThreeWayReconEngine:
@@ -165,9 +166,9 @@ class ThreeWayReconEngine:
           3. Fabric vs Odoo
         Generates audit Excel and uploads to SharePoint 'Recon_Output(Daily + Monthly)'.
         """
-        end_d = target_end_date or (datetime.now().date() - timedelta(days=1))
+        end_d = target_end_date or (datetime.now(AST_TIMEZONE).date() - timedelta(days=1))
         start_d = end_d - timedelta(days=days - 1)
-        exec_time = datetime.now()
+        exec_time = datetime.now(AST_TIMEZONE)
 
         logger.info(f"Starting 15-day rolling reconciliation: {start_d} to {end_d}...")
 
@@ -266,6 +267,14 @@ class ThreeWayReconEngine:
         res_skidata_fabric = self._compare_datasets(df_skidata_fabric, df_fabric, "SkiData", "Fabric")
         res_fabric_odoo = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
 
+        # 4b. Compare Current vs Past 3 Weeks Tickets & Revenue by Location (from Live Odoo ERP)
+        threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
+        location_comparison = self.compare_current_vs_past_by_location(
+            target_date=end_d,
+            threshold_pct=threshold_pct,
+            df_odoo_cache=df_odoo,
+        )
+
         # 5. Build Master Audit Excel Workbook
         os.makedirs(output_dir, exist_ok=True)
         report_filename = f"Daily_15Day_Reconciliation_{start_d}_to_{end_d}.xlsx"
@@ -277,6 +286,7 @@ class ThreeWayReconEngine:
             res_skidata_odoo=res_skidata_odoo,
             res_skidata_fabric=res_skidata_fabric,
             res_fabric_odoo=res_fabric_odoo,
+            location_comparison=location_comparison,
         )
 
         # 6. Upload to SharePoint folder 'Recon_Output(Daily + Monthly)'
@@ -292,12 +302,206 @@ class ThreeWayReconEngine:
             "end_date": end_d.isoformat(),
             "execution_time": exec_time.isoformat(),
             "report_file": report_filename,
+            "report_path": report_path,
             "sharepoint_url": upload_result.get("webUrl", ""),
             "comparisons": {
                 "skidata_vs_odoo": self._format_result_for_json(res_skidata_odoo),
                 "skidata_vs_fabric": self._format_result_for_json(res_skidata_fabric),
                 "fabric_vs_odoo": self._format_result_for_json(res_fabric_odoo),
             },
+            "location_comparison": location_comparison,
+        }
+
+    def compare_current_vs_past_by_location(
+        self,
+        target_date: Optional[date] = None,
+        threshold_pct: float = 5.0,
+        df_odoo_cache: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """
+        Compares target_date (default: latest completed AST day) mall-wise Odoo tickets &
+        revenue against the same weekday over the last 3 weeks (T-7, T-14, T-21).
+        Flags any Mall or Total whose deviation exceeds threshold_pct (default: 5%).
+        """
+        t_date = target_date or (datetime.now(AST_TIMEZONE).date() - timedelta(days=1))
+        w1_date = t_date - timedelta(days=7)
+        w2_date = t_date - timedelta(days=14)
+        w3_date = t_date - timedelta(days=21)
+        eval_dates = [t_date, w1_date, w2_date, w3_date]
+
+        logger.info(
+            f"Running Location Comparison (Odoo): {t_date} ({t_date.strftime('%a')}) "
+            f"vs Past 3 Weeks [{w1_date}, {w2_date}, {w3_date}] (threshold=±{threshold_pct}%)"
+        )
+
+        # Build cache by Date string from df_odoo_cache if available
+        frames_by_date: Dict[str, pd.DataFrame] = {}
+        cached_dates_present: set[str] = set()
+        if df_odoo_cache is not None and not df_odoo_cache.empty and "Date" in df_odoo_cache.columns:
+            cache_copy = df_odoo_cache.copy()
+            cache_copy["Date"] = cache_copy["Date"].astype(str).str.slice(0, 10)
+            cached_dates_present = set(cache_copy["Date"].unique())
+            for d in eval_dates:
+                d_str = d.isoformat()
+                if d_str in cached_dates_present:
+                    frames_by_date[d_str] = cache_copy[cache_copy["Date"] == d_str].copy()
+
+        # Fetch only dates not already covered in df_odoo_cache (typically T-21)
+        for d in eval_dates:
+            d_str = d.isoformat()
+            if d_str not in frames_by_date:
+                df_day = self.odoo.fetch_invoices_for_date_range(d, d)
+                if not df_day.empty:
+                    df_day = df_day.copy()
+                    df_day["Date"] = df_day["Date"].astype(str).str.slice(0, 10)
+                frames_by_date[d_str] = df_day
+
+        def _agg_by_mall(df_day: Optional[pd.DataFrame]) -> Dict[str, Tuple[int, float]]:
+            if df_day is None or df_day.empty:
+                return {}
+            work = df_day.copy()
+            if "Mall_Name" not in work.columns or (work["Mall_Name"] == "All Malls").all():
+                work["Mall_Name"] = work["Ticket_Number"].map(resolve_mall_from_ticket_sequence)
+            grouped = (
+                work.groupby("Mall_Name")
+                .agg(
+                    Tickets=("Ticket_Number", "nunique"),
+                    Revenue=("Payment", "sum"),
+                )
+                .reset_index()
+            )
+            return {
+                str(r["Mall_Name"]): (int(r["Tickets"]), float(r["Revenue"]))
+                for _, r in grouped.iterrows()
+            }
+
+        agg_t = _agg_by_mall(frames_by_date.get(t_date.isoformat()))
+        agg_w1 = _agg_by_mall(frames_by_date.get(w1_date.isoformat()))
+        agg_w2 = _agg_by_mall(frames_by_date.get(w2_date.isoformat()))
+        agg_w3 = _agg_by_mall(frames_by_date.get(w3_date.isoformat()))
+
+        canonical_malls = sorted(set(FACILITY_CODE_TO_MALL.values()))
+        extra_malls = sorted(
+            (set(agg_t) | set(agg_w1) | set(agg_w2) | set(agg_w3)) - set(canonical_malls)
+        )
+        all_malls = canonical_malls + [m for m in extra_malls if m and m != "All Malls"]
+
+        def _build_row(
+            mall_name: str,
+            cur_t: int,
+            cur_r: float,
+            w1_t: int,
+            w1_r: float,
+            w2_t: int,
+            w2_r: float,
+            w3_t: int,
+            w3_r: float,
+            is_total: bool = False,
+        ) -> Dict[str, Any]:
+            avg_t = round((w1_t + w2_t + w3_t) / 3.0, 1)
+            avg_r = round((w1_r + w2_r + w3_r) / 3.0, 2)
+
+            diff_t = round(cur_t - avg_t, 1)
+            diff_r = round(cur_r - avg_r, 2)
+
+            if avg_t > 0:
+                t_dev_pct = round(((cur_t - avg_t) / avg_t) * 100.0, 2)
+            elif cur_t > 0:
+                t_dev_pct = 100.0
+            else:
+                t_dev_pct = 0.0
+
+            if avg_r > 0:
+                r_dev_pct = round(((cur_r - avg_r) / avg_r) * 100.0, 2)
+            elif cur_r > 0:
+                r_dev_pct = 100.0
+            else:
+                r_dev_pct = 0.0
+
+            # Primary performance metric: Revenue & Ticket deviation exceeding ±threshold_pct
+            rev_breach = abs(r_dev_pct) > threshold_pct
+            tkt_breach = abs(t_dev_pct) > threshold_pct
+            is_flagged = rev_breach or tkt_breach
+
+            primary_dev = r_dev_pct if abs(r_dev_pct) >= abs(t_dev_pct) else t_dev_pct
+            if is_flagged:
+                direction = "DROP" if primary_dev < 0 else "SURGE"
+                perf_status = f"FLAGGED {direction} ({primary_dev:+.1f}%)"
+            else:
+                perf_status = f"NORMAL ({primary_dev:+.1f}%)"
+
+            return {
+                "mall_name": mall_name,
+                "is_total": is_total,
+                "current_tickets": int(cur_t),
+                "current_revenue": round(float(cur_r), 2),
+                "week1_tickets": int(w1_t),
+                "week1_revenue": round(float(w1_r), 2),
+                "week2_tickets": int(w2_t),
+                "week2_revenue": round(float(w2_r), 2),
+                "week3_tickets": int(w3_t),
+                "week3_revenue": round(float(w3_r), 2),
+                "avg_3w_tickets": avg_t,
+                "avg_3w_revenue": avg_r,
+                "diff_tickets": diff_t,
+                "diff_revenue": diff_r,
+                "ticket_deviation_pct": t_dev_pct,
+                "revenue_deviation_pct": r_dev_pct,
+                "is_flagged": is_flagged,
+                "performance_status": perf_status,
+            }
+
+        rows: List[Dict[str, Any]] = []
+        tot_cur_t = tot_w1_t = tot_w2_t = tot_w3_t = 0
+        tot_cur_r = tot_w1_r = tot_w2_r = tot_w3_r = 0.0
+
+        for mall in all_malls:
+            ct, cr = agg_t.get(mall, (0, 0.0))
+            w1t, w1r = agg_w1.get(mall, (0, 0.0))
+            w2t, w2r = agg_w2.get(mall, (0, 0.0))
+            w3t, w3r = agg_w3.get(mall, (0, 0.0))
+            rows.append(_build_row(mall, ct, cr, w1t, w1r, w2t, w2r, w3t, w3r, is_total=False))
+            tot_cur_t += ct
+            tot_cur_r += cr
+            tot_w1_t += w1t
+            tot_w1_r += w1r
+            tot_w2_t += w2t
+            tot_w2_r += w2r
+            tot_w3_t += w3t
+            tot_w3_r += w3r
+
+        total_row = _build_row(
+            "Total (All Malls)",
+            tot_cur_t,
+            tot_cur_r,
+            tot_w1_t,
+            tot_w1_r,
+            tot_w2_t,
+            tot_w2_r,
+            tot_w3_t,
+            tot_w3_r,
+            is_total=True,
+        )
+        rows.append(total_row)
+
+        flagged_malls = [r["mall_name"] for r in rows if not r["is_total"] and r["is_flagged"]]
+        has_alert = any(r["is_flagged"] for r in rows)
+
+        return {
+            "title": "Compare Current vs Past Tickets by Location",
+            "target_date": t_date.isoformat(),
+            "target_weekday": t_date.strftime("%A"),
+            "past_dates": {
+                "week_1": w1_date.isoformat(),
+                "week_2": w2_date.isoformat(),
+                "week_3": w3_date.isoformat(),
+            },
+            "threshold_pct": threshold_pct,
+            "flagged_count": len(flagged_malls),
+            "flagged_malls": flagged_malls,
+            "total_flagged": total_row["is_flagged"],
+            "has_alert": has_alert,
+            "rows": rows,
         }
 
     def run_monthly_recon(
@@ -450,6 +654,7 @@ class ThreeWayReconEngine:
         res_skidata_odoo: Optional[Dict[str, Any]] = None,
         res_skidata_fabric: Optional[Dict[str, Any]] = None,
         res_fabric_odoo: Optional[Dict[str, Any]] = None,
+        location_comparison: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Builds a formatted multi-tab Excel workbook with executive summary and detail tabs."""
         wb = openpyxl.Workbook()
@@ -539,6 +744,67 @@ class ThreeWayReconEngine:
                 max_len = max(len(str(cell.value or "")) for cell in col)
                 col_letter = get_column_letter(col[0].column)
                 ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
+
+        # Add Location vs 3-Week Same-Day Comparison tab when available
+        if location_comparison and location_comparison.get("rows"):
+            ws_loc = wb.create_sheet(title="Location_vs_3Wk_Avg")
+            t_date = location_comparison.get("target_date", "")
+            p_dates = location_comparison.get("past_dates", {})
+            ws_loc.cell(
+                row=1,
+                column=1,
+                value=f"Compare Current ({t_date}) vs Past 3 Weeks by Location (Odoo ERP)",
+            ).font = header_font
+
+            loc_cols = [
+                "Location (Mall)",
+                f"Current Tickets ({t_date})",
+                f"Current SAR ({t_date})",
+                f"Wk-1 Tickets ({p_dates.get('week_1', '')})",
+                f"Wk-1 SAR ({p_dates.get('week_1', '')})",
+                f"Wk-2 Tickets ({p_dates.get('week_2', '')})",
+                f"Wk-2 SAR ({p_dates.get('week_2', '')})",
+                f"Wk-3 Tickets ({p_dates.get('week_3', '')})",
+                f"Wk-3 SAR ({p_dates.get('week_3', '')})",
+                "3-Wk Avg Tickets",
+                "3-Wk Avg SAR",
+                "Tickets Dev %",
+                "Revenue Dev %",
+                "Performance Status",
+            ]
+            for c_idx, c_name in enumerate(loc_cols, start=1):
+                cell = ws_loc.cell(row=3, column=c_idx, value=c_name)
+                cell.fill = fill_navy
+                cell.font = sub_font
+
+            for r_offset, r in enumerate(location_comparison["rows"], start=4):
+                vals = [
+                    r["mall_name"],
+                    r["current_tickets"],
+                    r["current_revenue"],
+                    r["week1_tickets"],
+                    r["week1_revenue"],
+                    r["week2_tickets"],
+                    r["week2_revenue"],
+                    r["week3_tickets"],
+                    r["week3_revenue"],
+                    r["avg_3w_tickets"],
+                    r["avg_3w_revenue"],
+                    f"{r['ticket_deviation_pct']:+.2f}%",
+                    f"{r['revenue_deviation_pct']:+.2f}%",
+                    r["performance_status"],
+                ]
+                row_fill = fill_red if r["is_flagged"] else fill_green
+                for c_idx, v in enumerate(vals, start=1):
+                    cell = ws_loc.cell(row=r_offset, column=c_idx, value=v)
+                    cell.fill = row_fill
+                    if r["is_total"] or r["is_flagged"]:
+                        cell.font = Font(bold=True, color="991B1B" if r["is_flagged"] else "065F46")
+
+            for col in ws_loc.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                col_letter = get_column_letter(col[0].column)
+                ws_loc.column_dimensions[col_letter].width = max(max_len + 3, 14)
 
         wb.save(file_path)
         logger.info(f"Reconciliation Excel workbook saved: {file_path}")

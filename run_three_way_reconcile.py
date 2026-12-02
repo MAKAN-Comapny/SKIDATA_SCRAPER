@@ -23,9 +23,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from datetime import date, datetime
 
+from notifier import dispatch_location_deviation_alert
 from three_way_recon_engine import ThreeWayReconEngine
 
 logging.basicConfig(
@@ -81,6 +83,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Force mock mode for local testing without network access",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Generate reports without sending email notifications",
+    )
     return parser.parse_args()
 
 
@@ -122,6 +129,31 @@ def main() -> int:
                 f"Ticket Variance: {summary.get('total_ticket_variance')} | "
                 f"Rev Variance: {summary.get('total_revenue_variance')} SAR"
             )
+
+        # Log & notify on Location vs 3-Week Same-Day Comparison
+        loc_comp = result.get("location_comparison") or {}
+        if loc_comp.get("rows"):
+            logger.info(
+                f"Location vs 3-Week Avg ({loc_comp.get('target_date')} {loc_comp.get('target_weekday')}): "
+                f"Flagged={loc_comp.get('flagged_count', 0)}, HasAlert={loc_comp.get('has_alert', False)}"
+            )
+            for lr in loc_comp["rows"]:
+                logger.info(
+                    f"  - {lr['mall_name']}: Cur={lr['current_tickets']} ({lr['current_revenue']:,.2f} SAR) | "
+                    f"3W Avg={lr['avg_3w_tickets']} ({lr['avg_3w_revenue']:,.2f} SAR) | "
+                    f"{lr['performance_status']}"
+                )
+            if loc_comp.get("has_alert"):
+                preview_html = os.path.join(
+                    args.output_dir,
+                    f"Location_Deviation_Alert_{loc_comp.get('target_date', 'latest')}.html",
+                )
+                dispatch_location_deviation_alert(
+                    loc_comp=loc_comp,
+                    attachment_path=result.get("report_path"),
+                    dry_run=args.dry_run,
+                    output_html_path=preview_html,
+                )
 
     elif args.mode == "monthly":
         if not args.month:

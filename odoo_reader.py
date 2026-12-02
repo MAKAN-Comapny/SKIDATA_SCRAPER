@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional
 import pandas as pd
@@ -23,6 +24,27 @@ logger = logging.getLogger("odoo_reader")
 
 DEFAULT_ODOO_API_ENDPOINT = "https://makan-odoo-fabric-api-2026.azurewebsites.net/api/invoices"
 DEFAULT_ODOO_API_KEY = os.getenv("ODOO_API_KEY_HEADER", "")
+
+# SKIDATA Ticket Sequence characters [10:14] encode the exact facility ID
+FACILITY_CODE_TO_MALL = {
+    "5024": "01 - The View Mall Riyadh",
+    "5029": "02 - Nakheel Mall Dammam",
+    "5027": "03 - Arab Mall Jeddah",
+    "5028": "06 - Al Noor Mall Madinah",
+}
+
+
+def resolve_mall_from_ticket_sequence(ticket_sequence: object) -> str:
+    """Resolves canonical Mall Name from a SKIDATA ticket_sequence."""
+    seq = str(ticket_sequence or "").strip()
+    if len(seq) >= 14:
+        fac = seq[10:14]
+        if fac in FACILITY_CODE_TO_MALL:
+            return FACILITY_CODE_TO_MALL[fac]
+    for code, mall_name in FACILITY_CODE_TO_MALL.items():
+        if f"10{code}" in seq:
+            return mall_name
+    return "Unknown Mall"
 
 
 class OdooReader:
@@ -49,15 +71,21 @@ class OdooReader:
         self.mock_mode = mock_mode or os.getenv("MOCK_ODOO", "").lower() in ("true", "1", "yes")
 
     def fetch_invoices_for_date_range(
-        self, from_date: date, to_date: date, limit: int = 1000
+        self, from_date: date, to_date: date, limit: int = 200
     ) -> pd.DataFrame:
         """
         Fetches all posted and paid invoices between from_date and to_date.
-        Automatically handles pagination using offset until all records are retrieved.
+        Automatically handles pagination using offset until all records are retrieved,
+        with retry backoff for transient gateway errors.
         """
         if self.mock_mode:
             logger.info("OdooReader running in MOCK MODE - generating synthetic Odoo invoice data.")
             return self._generate_mock_invoices(from_date, to_date)
+
+        if not self.api_key:
+            logger.error(
+                "ODOO_API_KEY_HEADER / AZURE_API_KEY is not configured! Cannot authenticate with Odoo API."
+            )
 
         headers = {"x-functions-key": self.api_key}
         all_invoices = []
@@ -67,7 +95,7 @@ class OdooReader:
             f"Querying Odoo API [{self.endpoint}] for date range: {from_date} to {to_date}..."
         )
 
-        # Loop through pages
+        # Loop through pages with retry on transient network/5xx errors
         while True:
             params = {
                 "source": "skidata",
@@ -76,25 +104,51 @@ class OdooReader:
                 "limit": limit,
                 "offset": offset,
             }
-            try:
-                resp = requests.get(self.endpoint, headers=headers, params=params, timeout=45)
-                if resp.status_code != 200:
-                    logger.error(
-                        f"Odoo API request failed (HTTP {resp.status_code}): {resp.text}"
-                    )
+            resp = None
+            last_exc = None
+            for attempt in range(1, 4):
+                try:
+                    resp = requests.get(self.endpoint, headers=headers, params=params, timeout=45)
+                    if resp.status_code in (500, 502, 503, 504) and attempt < 3:
+                        wait_s = 2 * attempt
+                        logger.warning(
+                            f"Odoo API transient HTTP {resp.status_code} at offset {offset} "
+                            f"(attempt {attempt}/3). Retrying in {wait_s}s..."
+                        )
+                        time.sleep(wait_s)
+                        continue
                     break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < 3:
+                        wait_s = 2 * attempt
+                        logger.warning(
+                            f"Odoo API request error at offset {offset} (attempt {attempt}/3): {exc}. "
+                            f"Retrying in {wait_s}s..."
+                        )
+                        time.sleep(wait_s)
+                    else:
+                        logger.error(f"Error querying Odoo API at offset {offset} after 3 attempts: {exc}")
 
-                body = resp.json()
-                items = body.get("data", [])
-                all_invoices.extend(items)
-
-                has_more = body.get("has_more", False)
-                if not has_more or len(items) < limit:
-                    break
-                offset += limit
-            except Exception as exc:
-                logger.error(f"Error querying Odoo API at offset {offset}: {exc}")
+            if resp is None:
+                if last_exc:
+                    logger.error(f"Aborting Odoo API fetch due to connection failure: {last_exc}")
                 break
+
+            if resp.status_code != 200:
+                logger.error(
+                    f"Odoo API request failed (HTTP {resp.status_code}): {resp.text}"
+                )
+                break
+
+            body = resp.json()
+            items = body.get("data", [])
+            all_invoices.extend(items)
+
+            has_more = body.get("has_more", False)
+            if not has_more or len(items) < limit:
+                break
+            offset += limit
 
         logger.info(f"Odoo API query complete: Retrieved {len(all_invoices):,} total invoice(s).")
 
@@ -133,7 +187,7 @@ class OdooReader:
         df_clean["In_Time"] = df.get("in_time", "")
         df_clean["Out_Time"] = df.get("out_time", "")
         df_clean["Plate_Number"] = df.get("plate_number", "")
-        df_clean["Mall_Name"] = "All Malls"
+        df_clean["Mall_Name"] = df_clean["Ticket_Number"].map(resolve_mall_from_ticket_sequence)
 
         # Filter out empty, 'False', or 'None' ticket sequences
         df_clean = df_clean[
@@ -167,17 +221,20 @@ class OdooReader:
         rows = []
         curr = from_date
         tkt_counter = 100000
+        fac_codes = list(FACILITY_CODE_TO_MALL.keys())
 
         while curr <= to_date:
-            # 50 tickets per day for mock
+            # 50 tickets per day distributed across all 4 malls for mock
             for i in range(50):
                 tkt_counter += 1
-                seq = f"308119841050277{tkt_counter:08d}"
+                fac = fac_codes[i % len(fac_codes)]
+                mall_name = FACILITY_CODE_TO_MALL[fac]
+                seq = f"3081198410{fac}77{tkt_counter:08d}"
                 amount = 10.0 if (i % 3 != 0) else 20.0
                 rows.append(
                     {
                         "Ticket_Number": seq,
-                        "Date": curr,
+                        "Date": curr.isoformat(),
                         "Invoice_Number": f"C-INV/2026/{tkt_counter:07d}",
                         "Payment": amount,
                         "State": "posted",
@@ -185,7 +242,7 @@ class OdooReader:
                         "In_Time": f"{curr} 10:00:00",
                         "Out_Time": f"{curr} 12:30:00",
                         "Plate_Number": f"{i}ABC",
-                        "Mall_Name": "All Malls",
+                        "Mall_Name": mall_name,
                     }
                 )
             curr += timedelta(days=1)

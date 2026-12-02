@@ -475,3 +475,30 @@ body {
   font-size: 12px;
   color: #166534;
 }
+
+/* Location Comparison Row Highlights */
+.row-flagged {
+  background-color: #fef2f2 !important;
+}
+
+.row-flagged td {
+  color: #991b1b;
+}
+
+.row-total td {
+  border-top: 2px solid #1a237e;
+  background-color: #f8fafc;
+  font-weight: 700;
+}
+
+.row-total.row-flagged td {
+  background-color: #fee2e2;
+  color: #991b1b;
+}
+
+.sub-metric {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+}

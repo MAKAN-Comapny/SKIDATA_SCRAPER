@@ -114,6 +114,9 @@ async function loadDailyRecon(forceRefresh = false) {
       firstAcc.classList.add("open");
     }
 
+    // Render "Compare Current vs Past Tickets by Location"
+    renderLocationComparison(data.location_comparison);
+
   } catch (err) {
     console.error("Failed to load daily reconciliation:", err);
     if (syncTimeEl) {
@@ -127,6 +130,109 @@ async function loadDailyRecon(forceRefresh = false) {
         metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting Sync</span>`;
       }
     });
+    renderLocationComparison(null);
+  }
+}
+
+/**
+ * Render "Compare Current vs Past Tickets by Location" (3-Week Odoo ERP Comparison)
+ */
+function renderLocationComparison(locComp) {
+  const badgeEl = document.getElementById("locationCompBadge");
+  const descEl = document.getElementById("locationCompDesc");
+  const tableEl = document.getElementById("tableLocationComp");
+
+  if (!tableEl) return;
+  const tbody = tableEl.querySelector("tbody");
+
+  if (!locComp || !Array.isArray(locComp.rows) || locComp.rows.length === 0) {
+    if (badgeEl) {
+      badgeEl.innerHTML = `<span class="badge badge-warning">Awaiting Recon Run</span>`;
+    }
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="padding:20px; color: var(--text-muted);">No location comparison data yet. Run Daily Recon to fetch Odoo 3-week location breakdown.</td></tr>`;
+    }
+    return;
+  }
+
+  const past = locComp.past_dates || {};
+  const tDate = locComp.target_date || "Current";
+  const tWeekday = locComp.target_weekday ? ` (${locComp.target_weekday})` : "";
+  const threshold = locComp.threshold_pct ?? 5;
+
+  if (descEl) {
+    descEl.textContent = `Live Odoo ERP comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
+  }
+
+  const thCur = document.getElementById("thLocCurrent");
+  const thW1 = document.getElementById("thLocWeek1");
+  const thW2 = document.getElementById("thLocWeek2");
+  const thW3 = document.getElementById("thLocWeek3");
+  if (thCur) thCur.textContent = `Current (${tDate})`;
+  if (thW1 && past.week_1) thW1.textContent = `Past Wk 1 (${past.week_1})`;
+  if (thW2 && past.week_2) thW2.textContent = `Past Wk 2 (${past.week_2})`;
+  if (thW3 && past.week_3) thW3.textContent = `Past Wk 3 (${past.week_3})`;
+
+  if (badgeEl) {
+    if (locComp.has_alert) {
+      const flaggedLabel = locComp.flagged_count > 0
+        ? `${locComp.flagged_count} Mall(s) Flagged`
+        : "Total Flagged";
+      badgeEl.innerHTML = `<span class="badge badge-mismatch">🚨 Alert (&gt;${threshold}%): ${flaggedLabel}</span>`;
+    } else {
+      badgeEl.innerHTML = `<span class="badge badge-match">✅ All Locations Within ±${threshold}%</span>`;
+    }
+  }
+
+  if (tbody) {
+    const fmtSar = (v) =>
+      Number(v || 0).toLocaleString(undefined, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      });
+
+    tbody.innerHTML = locComp.rows
+      .map((row) => {
+        const classes = [];
+        if (row.is_total) classes.push("row-total");
+        if (row.is_flagged) classes.push("row-flagged");
+        const badgeClass = row.is_flagged ? "badge-mismatch" : "badge-match";
+        const devColor = row.is_flagged ? "#b91c1c" : "#059669";
+
+        return `
+          <tr class="${classes.join(" ")}">
+            <td><strong>${row.mall_name}</strong></td>
+            <td>
+              <strong>${Number(row.current_tickets || 0).toLocaleString()}</strong>
+              <span class="sub-metric">${fmtSar(row.current_revenue)} SAR</span>
+            </td>
+            <td>
+              ${Number(row.week1_tickets || 0).toLocaleString()}
+              <span class="sub-metric">${fmtSar(row.week1_revenue)} SAR</span>
+            </td>
+            <td>
+              ${Number(row.week2_tickets || 0).toLocaleString()}
+              <span class="sub-metric">${fmtSar(row.week2_revenue)} SAR</span>
+            </td>
+            <td>
+              ${Number(row.week3_tickets || 0).toLocaleString()}
+              <span class="sub-metric">${fmtSar(row.week3_revenue)} SAR</span>
+            </td>
+            <td>
+              <strong>${Number(row.avg_3w_tickets || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}</strong>
+              <span class="sub-metric">${fmtSar(row.avg_3w_revenue)} SAR</span>
+            </td>
+            <td style="font-weight: 700; color: ${devColor};">
+              ${Number(row.ticket_deviation_pct || 0) >= 0 ? "+" : ""}${Number(row.ticket_deviation_pct || 0).toFixed(1)}% Qty
+              <span class="sub-metric" style="color: ${devColor}; font-weight: 600;">
+                ${Number(row.revenue_deviation_pct || 0) >= 0 ? "+" : ""}${Number(row.revenue_deviation_pct || 0).toFixed(1)}% SAR
+              </span>
+            </td>
+            <td><span class="badge ${badgeClass}">${row.performance_status}</span></td>
+          </tr>
+        `;
+      })
+      .join("");
   }
 }
 
@@ -515,7 +621,7 @@ async function triggerDailyRecon() {
             clearInterval(poll);
             if (btn) btn.disabled = false;
             if (btnText) btnText.textContent = "↻ Run Daily Recon";
-            loadDailyReconciliation(true);
+            loadDailyRecon(true);
           }
         }
         if (seconds >= 300) {
@@ -531,11 +637,6 @@ async function triggerDailyRecon() {
     alert(`Could not trigger daily recon: ${err.message}`);
     if (btn) btn.disabled = false;
     if (btnText) btnText.textContent = "↻ Run Daily Recon";
-  }
-}
-
-  if (resultsContainer) {
-    resultsContainer.scrollIntoView({ behavior: "smooth" });
   }
 }
 
