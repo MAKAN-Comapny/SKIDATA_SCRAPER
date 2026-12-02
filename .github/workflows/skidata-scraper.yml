@@ -120,8 +120,8 @@ jobs:
           CLIENT_ID: ${{ secrets.CLIENT_ID }}
           CLIENT_SECRET: ${{ secrets.CLIENT_SECRET }}
           SHAREPOINT_SITE_NAME: ${{ secrets.SHAREPOINT_SITE_NAME }}
-          ODOO_API_ENDPOINT: ${{ secrets.ODOO_API_ENDPOINT }}
-          ODOO_API_KEY_HEADER: ${{ secrets.ODOO_API_KEY_HEADER }}
+          ODOO_FUNCTION_KEY: ${{ secrets.ODOO_FUNCTION_KEY || secrets.ODOO_API_KEY_HEADER || secrets.AZURE_FUNCTION_KEY || secrets.AZURE_API_KEY }}
+          ODOO_API_KEY_HEADER: ${{ secrets.ODOO_FUNCTION_KEY || secrets.ODOO_API_KEY_HEADER || secrets.AZURE_FUNCTION_KEY || secrets.AZURE_API_KEY }}
           FABRIC_SCHEMA: "Skidata15"
           ANOMALY_THRESHOLD_PCT: "5.0"
           RECON_ALERT_RECIPIENTS: "sumit.dhankhar@makan.sa,karim.essam@makan.sa"

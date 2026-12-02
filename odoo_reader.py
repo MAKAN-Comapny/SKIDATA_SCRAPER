@@ -23,7 +23,7 @@ load_dotenv()
 logger = logging.getLogger("odoo_reader")
 
 DEFAULT_ODOO_API_ENDPOINT = "https://makan-odoo-fabric-api-2026.azurewebsites.net/api/invoices"
-DEFAULT_ODOO_API_KEY = os.getenv("ODOO_API_KEY_HEADER", "")
+DEFAULT_ODOO_FUNCTION_KEY = os.getenv("ODOO_FUNCTION_KEY", "") or os.getenv("ODOO_API_KEY_HEADER", "")
 
 # SKIDATA Ticket Sequence characters [10:14] encode the exact facility ID
 FACILITY_CODE_TO_MALL = {
@@ -64,18 +64,20 @@ class OdooReader:
         )
         self.api_key = (
             api_key
+            or os.getenv("ODOO_FUNCTION_KEY")
             or os.getenv("ODOO_API_KEY_HEADER")
+            or os.getenv("AZURE_FUNCTION_KEY")
             or os.getenv("AZURE_API_KEY")
-            or DEFAULT_ODOO_API_KEY
+            or DEFAULT_ODOO_FUNCTION_KEY
         )
         self.mock_mode = mock_mode or os.getenv("MOCK_ODOO", "").lower() in ("true", "1", "yes")
 
     def fetch_invoices_for_date_range(
-        self, from_date: date, to_date: date, limit: int = 200
+        self, from_date: date, to_date: date, limit: int = 500
     ) -> pd.DataFrame:
         """
         Fetches all posted and paid invoices between from_date and to_date.
-        Automatically handles pagination using offset until all records are retrieved,
+        Uses day-by-day chunking and offset pagination (matching download_odoo_invoices.py)
         with retry backoff for transient gateway errors.
         """
         if self.mock_mode:
@@ -84,71 +86,79 @@ class OdooReader:
 
         if not self.api_key:
             logger.error(
-                "ODOO_API_KEY_HEADER / AZURE_API_KEY is not configured! Cannot authenticate with Odoo API."
+                "Odoo Azure Function key missing! Add ODOO_FUNCTION_KEY (or ODOO_API_KEY_HEADER) in GitHub Secrets / .env."
             )
 
         headers = {"x-functions-key": self.api_key}
         all_invoices = []
-        offset = 0
 
         logger.info(
-            f"Querying Odoo API [{self.endpoint}] for date range: {from_date} to {to_date}..."
+            f"Querying Odoo API [{self.endpoint}] day-by-day for date range: {from_date} to {to_date}..."
         )
 
-        # Loop through pages with retry on transient network/5xx errors
-        while True:
-            params = {
-                "source": "skidata",
-                "from_date": from_date.isoformat(),
-                "to_date": to_date.isoformat(),
-                "limit": limit,
-                "offset": offset,
-            }
-            resp = None
-            last_exc = None
-            for attempt in range(1, 4):
-                try:
-                    resp = requests.get(self.endpoint, headers=headers, params=params, timeout=45)
-                    if resp.status_code in (500, 502, 503, 504) and attempt < 3:
-                        wait_s = 2 * attempt
-                        logger.warning(
-                            f"Odoo API transient HTTP {resp.status_code} at offset {offset} "
-                            f"(attempt {attempt}/3). Retrying in {wait_s}s..."
-                        )
-                        time.sleep(wait_s)
-                        continue
+        curr_date = from_date
+        while curr_date <= to_date:
+            date_str = curr_date.isoformat()
+            offset = 0
+            day_items = []
+
+            while True:
+                params = {
+                    "source": "skidata",
+                    "from_date": date_str,
+                    "to_date": date_str,
+                    "limit": limit,
+                    "offset": offset,
+                }
+                resp = None
+                last_exc = None
+                for attempt in range(1, 4):
+                    try:
+                        resp = requests.get(self.endpoint, headers=headers, params=params, timeout=45)
+                        if resp.status_code in (500, 502, 503, 504) and attempt < 3:
+                            wait_s = 2 * attempt
+                            logger.warning(
+                                f"Odoo API transient HTTP {resp.status_code} for {date_str} at offset {offset} "
+                                f"(attempt {attempt}/3). Retrying in {wait_s}s..."
+                            )
+                            time.sleep(wait_s)
+                            continue
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < 3:
+                            wait_s = 2 * attempt
+                            logger.warning(
+                                f"Odoo API request error for {date_str} at offset {offset} (attempt {attempt}/3): {exc}. "
+                                f"Retrying in {wait_s}s..."
+                            )
+                            time.sleep(wait_s)
+                        else:
+                            logger.error(
+                                f"Error querying Odoo API for {date_str} at offset {offset} after 3 attempts: {exc}"
+                            )
+
+                if resp is None:
+                    if last_exc:
+                        logger.error(f"Aborting Odoo fetch for {date_str} due to connection failure: {last_exc}")
                     break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt < 3:
-                        wait_s = 2 * attempt
-                        logger.warning(
-                            f"Odoo API request error at offset {offset} (attempt {attempt}/3): {exc}. "
-                            f"Retrying in {wait_s}s..."
-                        )
-                        time.sleep(wait_s)
-                    else:
-                        logger.error(f"Error querying Odoo API at offset {offset} after 3 attempts: {exc}")
 
-            if resp is None:
-                if last_exc:
-                    logger.error(f"Aborting Odoo API fetch due to connection failure: {last_exc}")
-                break
+                if resp.status_code != 200:
+                    logger.error(
+                        f"Odoo API request failed for {date_str} (HTTP {resp.status_code}): {resp.text}"
+                    )
+                    break
 
-            if resp.status_code != 200:
-                logger.error(
-                    f"Odoo API request failed (HTTP {resp.status_code}): {resp.text}"
-                )
-                break
+                body = resp.json()
+                items = body.get("data", [])
+                day_items.extend(items)
 
-            body = resp.json()
-            items = body.get("data", [])
-            all_invoices.extend(items)
+                if not body.get("has_more", False) or len(items) == 0:
+                    break
+                offset += len(items)
 
-            has_more = body.get("has_more", False)
-            if not has_more or len(items) < limit:
-                break
-            offset += limit
+            all_invoices.extend(day_items)
+            curr_date += timedelta(days=1)
 
         logger.info(f"Odoo API query complete: Retrieved {len(all_invoices):,} total invoice(s).")
 
