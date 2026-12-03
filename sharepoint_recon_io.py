@@ -93,15 +93,19 @@ class SharePointReconIO:
         encoded_path = "/".join(
             requests.utils.quote(part, safe="") for part in folder_path.split("/") if part
         )
-        url = f"{GRAPH_BASE}/sites/{site_id}/drive/root:/{encoded_path}:/children"
+        url = f"{GRAPH_BASE}/sites/{site_id}/drive/root:/{encoded_path}:/children?$top=999"
 
-        r = requests.get(url, headers=headers, timeout=30)
-        if r.status_code == 404:
-            logger.warning(f"SharePoint folder '{folder_path}' does not exist (404).")
-            return []
-        r.raise_for_status()
-        items = r.json().get("value", [])
-        return [i for i in items if "file" in i]
+        all_files = []
+        while url:
+            r = requests.get(url, headers=headers, timeout=30)
+            if r.status_code == 404:
+                logger.warning(f"SharePoint folder '{folder_path}' does not exist (404).")
+                return []
+            r.raise_for_status()
+            body = r.json()
+            all_files.extend(i for i in body.get("value", []) if "file" in i)
+            url = body.get("@odata.nextLink")
+        return all_files
 
     def download_file(self, folder_path: str, file_name: str, dest_dir: str) -> str:
         """Downloads a specific file from SharePoint folder to local disk."""
