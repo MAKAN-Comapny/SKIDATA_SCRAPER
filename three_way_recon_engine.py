@@ -232,8 +232,16 @@ class ThreeWayReconEngine:
                     and f.get("name", "").endswith((".xlsx", ".xlsm"))
                 ]
                 if sp_excel:
-                    sp_excel.sort(key=lambda x: x.get("size", 0), reverse=True)
-                    downloaded = self.sharepoint.download_file("Ski Data 5", sp_excel[0]["name"], "downloads")
+                    sp_excel.sort(
+                        key=lambda x: (str(x.get("lastModifiedDateTime") or ""), int(x.get("size") or 0)),
+                        reverse=True,
+                    )
+                    chosen_sp = sp_excel[0]
+                    logger.info(
+                        f"Selected latest SharePoint rolling file: {chosen_sp.get('name')} "
+                        f"(modified={chosen_sp.get('lastModifiedDateTime')}, size={chosen_sp.get('size')})"
+                    )
+                    downloaded = self.sharepoint.download_file("Ski Data 5", chosen_sp["name"], "downloads")
                     if os.path.exists(downloaded):
                         df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
                             downloaded, date_filter=(start_d, end_d)

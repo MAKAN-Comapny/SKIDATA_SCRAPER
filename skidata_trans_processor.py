@@ -75,7 +75,13 @@ class SkiDataTransactionProcessor:
                 # If exact names don't match, load full sheet
                 df = pd.read_excel(excel_file, sheet_name=target_sheet)
             else:
-                df = pd.read_excel(excel_file, sheet_name=target_sheet, usecols=existing_cols)
+                col_dtypes = {c: str for c in existing_cols if "serial" in c.lower()}
+                df = pd.read_excel(
+                    excel_file,
+                    sheet_name=target_sheet,
+                    usecols=existing_cols,
+                    dtype=col_dtypes or None,
+                )
         except Exception as exc:
             logger.warning(f"Selective read failed ({exc}), falling back to full read...")
             df = pd.read_excel(file_path)
