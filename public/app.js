@@ -66,8 +66,9 @@ async function loadDailyRecon(forceRefresh = false) {
     // If workflow is currently running in GitHub Actions
     if (data.status === "running") {
       if (syncTimeEl) {
-        syncTimeEl.textContent = "⏳ GitHub Actions workflow is executing live reconciliation...";
+        syncTimeEl.textContent = "⏳ GitHub Actions workflow is executing live reconciliation... Auto-refreshing...";
       }
+      setTimeout(() => loadDailyRecon(false), 5000);
       return;
     }
 
@@ -607,29 +608,50 @@ async function triggerDailyRecon() {
 
     const data = await res.json();
     if (data.ok) {
+      const dispatchedAt = Date.now();
+      const prevSyncTime = dailyData && dailyData.execution_time ? String(dailyData.execution_time) : null;
+      const prevRunId = dailyData && dailyData.run_id ? dailyData.run_id : null;
+      let sawRunningState = false;
+
       if (syncTimeEl) {
         syncTimeEl.textContent = "⏳ 15-day rolling recon running in GitHub Actions...";
       }
       let seconds = 0;
       const poll = setInterval(async () => {
-        seconds += 3;
+        seconds += 4;
         if (btnText) btnText.textContent = `⏳ Running (${seconds}s)...`;
-        const sRes = await fetch("/api/status");
-        if (sRes.ok) {
-          const sData = await sRes.json();
-          if (sData.comparisons && Object.keys(sData.comparisons).length > 0) {
-            clearInterval(poll);
-            if (btn) btn.disabled = false;
-            if (btnText) btnText.textContent = "↻ Run Daily Recon";
-            loadDailyRecon(true);
+        try {
+          const sRes = await fetch(`/api/status?_t=${Date.now()}`);
+          if (sRes.ok) {
+            const sData = await sRes.json();
+            if (sData.status === "running") {
+              sawRunningState = true;
+            } else if (sData.comparisons && Object.keys(sData.comparisons).length > 0) {
+              const newExecMs = sData.execution_time ? Date.parse(sData.execution_time) : 0;
+              const isNewerRun =
+                (prevRunId && sData.run_id && sData.run_id !== prevRunId) ||
+                (prevSyncTime && sData.execution_time && String(sData.execution_time) !== prevSyncTime) ||
+                (newExecMs > dispatchedAt - 15000) ||
+                sawRunningState;
+
+              if (isNewerRun) {
+                clearInterval(poll);
+                if (btn) btn.disabled = false;
+                if (btnText) btnText.textContent = "↻ Run Daily Recon";
+                loadDailyRecon(true);
+                return;
+              }
+            }
           }
+        } catch (pollErr) {
+          console.warn("Daily recon poll warning:", pollErr);
         }
-        if (seconds >= 300) {
+        if (seconds >= 600) {
           clearInterval(poll);
           if (btn) btn.disabled = false;
           if (btnText) btnText.textContent = "↻ Run Daily Recon";
         }
-      }, 3000);
+      }, 4000);
     } else {
       throw new Error(data.detail || data.error || "Unknown dispatch response");
     }

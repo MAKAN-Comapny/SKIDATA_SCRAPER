@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 from starlette.testclient import TestClient
 
-from fabric_reader import _match_column
+from fabric_reader import FabricReader, _match_column
 from notifier import build_location_comparison_html
 from odoo_reader import OdooReader, resolve_mall_from_ticket_sequence
 from portal_server import app, engine
@@ -143,6 +143,27 @@ class TestSkiDataTransactionProcessor(unittest.TestCase):
                 ],
             )
             self.assertEqual(chosen, "Transaction_Date_Time")
+
+            # Verify get_ticket_details_range shifts Fabric UTC Transaction_Date_Time by +3h AST
+            fr = FabricReader(mock_mode=False)
+            captured_sql = []
+            with patch.object(fr, "get_schema_tables", return_value=["FactParking", "DimLocation"]):
+                with patch.object(
+                    fr,
+                    "_get_table_columns",
+                    side_effect=[
+                        ["Entry_Date_Time", "Exit_Date_Time", "Serial_Number", "Payment", "Transaction_Date_Time", "Location_ID"],
+                        ["Location_ID", "Location_Name"],
+                    ],
+                ):
+                    with patch.object(
+                        fr,
+                        "execute_query",
+                        side_effect=lambda sql: captured_sql.append(sql) or pd.DataFrame(columns=["Ticket_Number", "Date", "In_Time", "Out_Time", "Payment", "Mall_Name"]),
+                    ):
+                        fr.get_ticket_details_range(date(2026, 11, 18), date(2026, 12, 2))
+            self.assertTrue(len(captured_sql) == 1)
+            self.assertIn("DATEADD(hour, 3, TRY_CAST(r.[Transaction_Date_Time] AS DATETIME2))", captured_sql[0])
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

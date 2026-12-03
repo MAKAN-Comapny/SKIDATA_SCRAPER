@@ -444,6 +444,7 @@ class FabricReader:
         cols = self._get_table_columns(revenue_table)
 
         # 1. Resolve Date Column (prioritize transaction/exit/calendar date over entry timestamp)
+        #    Timestamps in Fabric Skidata15 are stored in UTC; shift +3h to align with AST (UTC+3).
         date_c = _match_column(cols, [
             "date", "transaction_date_time", "transactiondate", "transaction_date", "trandate",
             "exit_date_time", "exit_datetime", "datekey",
@@ -452,6 +453,8 @@ class FabricReader:
         if date_c:
             if "datekey" in date_c.lower():
                 date_expr = f"CONVERT(DATE, CAST(r.[{date_c}] AS VARCHAR(8)), 112)"
+            elif "time" in date_c.lower() or date_c.lower() == "created_at":
+                date_expr = f"CAST(DATEADD(hour, 3, TRY_CAST(r.[{date_c}] AS DATETIME2)) AS DATE)"
             else:
                 date_expr = f"CAST(r.[{date_c}] AS DATE)"
         else:
@@ -575,9 +578,15 @@ class FabricReader:
         loc_c = _match_column(cols, ["car park", "carpark", "car_park", "facility", "mall_name", "location_id"]) or "Car Park"
 
         if "datekey" in date_c.lower():
-            date_filter = f"CONVERT(DATE, CAST(r.[{date_c}] AS VARCHAR(8)), 112) = '{target_date.isoformat()}'"
+            date_expr = f"CONVERT(DATE, CAST(r.[{date_c}] AS VARCHAR(8)), 112)"
+            date_filter = f"{date_expr} = '{target_date.isoformat()}'"
+        elif "time" in date_c.lower():
+            # Fabric FactParking timestamps are UTC; convert to AST (+3h) to match SkiData & Odoo
+            date_expr = f"CAST(DATEADD(hour, 3, TRY_CAST(r.[{date_c}] AS DATETIME2)) AS DATE)"
+            date_filter = f"{date_expr} = '{target_date.isoformat()}'"
         else:
-            date_filter = f"CAST(r.[{date_c}] AS DATE) = '{target_date.isoformat()}'"
+            date_expr = f"CAST(r.[{date_c}] AS DATE)"
+            date_filter = f"{date_expr} = '{target_date.isoformat()}'"
 
         loc_filter = f"AND CAST(r.[{loc_c}] AS VARCHAR(100)) = '{location_id}'" if location_id else ""
         pay_filter = f"AND CAST(r.[{rev_c}] AS DECIMAL(18, 2)) > 0" if paid_only else ""
@@ -601,7 +610,7 @@ class FabricReader:
         sql = f"""
         SELECT 
             CAST(r.[{ticket_c}] AS VARCHAR(100)) AS [Ticket_Number],
-            CAST(r.[{date_c}] AS DATE) AS [Date],
+            {date_expr} AS [Date],
             CAST(r.[{in_c}] AS VARCHAR(50)) AS [In_Time],
             CAST(r.[{out_c}] AS VARCHAR(50)) AS [Out_Time],
             CAST(r.[{rev_c}] AS DECIMAL(18, 2)) AS [Payment],
@@ -620,7 +629,7 @@ class FabricReader:
             sql_fallback = f"""
             SELECT 
                 CAST(r.[{ticket_c}] AS VARCHAR(100)) AS [Ticket_Number],
-                CAST(r.[{date_c}] AS DATE) AS [Date],
+                {date_expr} AS [Date],
                 CAST(r.[{in_c}] AS VARCHAR(50)) AS [In_Time],
                 CAST(r.[{out_c}] AS VARCHAR(50)) AS [Out_Time],
                 CAST(r.[{rev_c}] AS DECIMAL(18, 2)) AS [Payment],
@@ -674,9 +683,15 @@ class FabricReader:
         if "datekey" in date_c.lower():
             start_k = start_date.strftime("%Y%m%d")
             end_k = end_date.strftime("%Y%m%d")
+            date_expr = f"CONVERT(DATE, CAST(r.[{date_c}] AS VARCHAR(8)), 112)"
             date_filter = f"CAST(r.[{date_c}] AS VARCHAR(8)) BETWEEN '{start_k}' AND '{end_k}'"
+        elif "time" in date_c.lower():
+            # Fabric FactParking timestamps are UTC; convert to AST (+3h) to match SkiData & Odoo
+            date_expr = f"CAST(DATEADD(hour, 3, TRY_CAST(r.[{date_c}] AS DATETIME2)) AS DATE)"
+            date_filter = f"{date_expr} BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}'"
         else:
-            date_filter = f"CAST(r.[{date_c}] AS DATE) BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}'"
+            date_expr = f"CAST(r.[{date_c}] AS DATE)"
+            date_filter = f"{date_expr} BETWEEN '{start_date.isoformat()}' AND '{end_date.isoformat()}'"
 
         loc_filter = f"AND CAST(r.[{loc_c}] AS VARCHAR(100)) = '{location_id}'" if location_id else ""
         pay_filter = f"AND CAST(r.[{rev_c}] AS DECIMAL(18, 2)) > 0" if paid_only else ""
@@ -699,7 +714,7 @@ class FabricReader:
         sql = f"""
         SELECT 
             CAST(r.[{ticket_c}] AS VARCHAR(100)) AS [Ticket_Number],
-            CAST(r.[{date_c}] AS DATE) AS [Date],
+            {date_expr} AS [Date],
             CAST(r.[{in_c}] AS VARCHAR(50)) AS [In_Time],
             CAST(r.[{out_c}] AS VARCHAR(50)) AS [Out_Time],
             CAST(r.[{rev_c}] AS DECIMAL(18, 2)) AS [Payment],
@@ -718,7 +733,7 @@ class FabricReader:
             sql_fallback = f"""
             SELECT 
                 CAST(r.[{ticket_c}] AS VARCHAR(100)) AS [Ticket_Number],
-                CAST(r.[{date_c}] AS DATE) AS [Date],
+                {date_expr} AS [Date],
                 CAST(r.[{in_c}] AS VARCHAR(50)) AS [In_Time],
                 CAST(r.[{out_c}] AS VARCHAR(50)) AS [Out_Time],
                 CAST(r.[{rev_c}] AS DECIMAL(18, 2)) AS [Payment],
