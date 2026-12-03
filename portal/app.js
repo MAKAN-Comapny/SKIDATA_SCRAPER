@@ -11,7 +11,7 @@ let pollInterval = null;
 
 // Initialize on DOM load
 document.addEventListener("DOMContentLoaded", () => {
-  loadDailyRecon();
+  initAuthAndDashboard();
 
   const refreshBtn = document.getElementById("refreshDailyBtn");
   if (refreshBtn) {
@@ -20,6 +20,108 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 });
+
+function showLoginScreen(errorMsg = "") {
+  const overlay = document.getElementById("loginOverlay");
+  const dashboard = document.getElementById("dashboardContent");
+  const errEl = document.getElementById("loginError");
+  const userInput = document.getElementById("loginUsername");
+
+  if (dashboard) dashboard.style.display = "none";
+  if (overlay) overlay.style.display = "flex";
+  if (errEl) {
+    if (errorMsg) {
+      errEl.textContent = errorMsg;
+      errEl.style.display = "block";
+    } else {
+      errEl.style.display = "none";
+    }
+  }
+  if (userInput) userInput.focus();
+}
+
+function showDashboardScreen() {
+  const overlay = document.getElementById("loginOverlay");
+  const dashboard = document.getElementById("dashboardContent");
+  if (overlay) overlay.style.display = "none";
+  if (dashboard) dashboard.style.display = "block";
+}
+
+async function initAuthAndDashboard() {
+  try {
+    const res = await fetch(`/api/login?_t=${Date.now()}`, { credentials: "same-origin" });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.authenticated) {
+        showDashboardScreen();
+        loadDailyRecon();
+        return;
+      }
+      if (data.configured === false) {
+        showLoginScreen("Portal credentials are not configured yet (set PORTAL_USERNAME and PORTAL_PASSWORD).");
+        return;
+      }
+    }
+  } catch (err) {
+    console.warn("Auth status check error:", err);
+  }
+  showLoginScreen();
+}
+
+async function handleLoginSubmit(event) {
+  event.preventDefault();
+  const userInput = document.getElementById("loginUsername");
+  const passInput = document.getElementById("loginPassword");
+  const submitBtn = document.getElementById("loginSubmitBtn");
+  const errEl = document.getElementById("loginError");
+
+  const username = userInput ? userInput.value.trim() : "";
+  const password = passInput ? passInput.value : "";
+
+  if (errEl) errEl.style.display = "none";
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Verifying...";
+  }
+
+  try {
+    const res = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.authenticated) {
+      showLoginScreen(data.detail || "Invalid username or password");
+      return;
+    }
+    if (passInput) passInput.value = "";
+    showDashboardScreen();
+    loadDailyRecon();
+  } catch (err) {
+    showLoginScreen("Unable to reach authentication server.");
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Log In";
+    }
+  }
+}
+
+async function logoutPortal() {
+  try {
+    await fetch("/api/logout", { method: "POST", credentials: "same-origin" });
+  } catch (err) {
+    console.warn("Logout warning:", err);
+  }
+  dailyData = null;
+  if (pollInterval) {
+    clearInterval(pollInterval);
+    pollInterval = null;
+  }
+  showLoginScreen();
+}
 
 /**
  * Toggle accordion collapse/expand
@@ -55,7 +157,11 @@ async function loadDailyRecon(forceRefresh = false) {
 
   try {
     const url = forceRefresh ? "/api/daily-recon?refresh=true" : "/api/daily-recon";
-    const response = await fetch(url);
+    const response = await fetch(url, { credentials: "same-origin" });
+    if (response.status === 401 || response.status === 503) {
+      showLoginScreen();
+      return;
+    }
     if (!response.ok) {
       throw new Error(`Server returned HTTP ${response.status}`);
     }

@@ -390,15 +390,64 @@ class TestThreeWayReconEngine(unittest.TestCase):
 
 
 class TestPortalApiEndpoints(unittest.TestCase):
-    """Tests for FastAPI Portal server endpoints."""
+    """Tests for FastAPI Portal server endpoints and single-user authentication gate."""
 
     def setUp(self):
-        # Configure client with mock engine
+        # Configure test credentials and mock engine
+        self._prev_user = os.environ.get("PORTAL_USERNAME")
+        self._prev_pass = os.environ.get("PORTAL_PASSWORD")
+        os.environ["PORTAL_USERNAME"] = "makan_admin"
+        os.environ["PORTAL_PASSWORD"] = "TestPass!2026"
+
         engine.mock_mode = True
         engine.odoo.mock_mode = True
         engine.fabric.mock_mode = True
         engine.sharepoint.mock_mode = True
         self.client = TestClient(app)
+
+    def tearDown(self):
+        if self._prev_user is None:
+            os.environ.pop("PORTAL_USERNAME", None)
+        else:
+            os.environ["PORTAL_USERNAME"] = self._prev_user
+        if self._prev_pass is None:
+            os.environ.pop("PORTAL_PASSWORD", None)
+        else:
+            os.environ["PORTAL_PASSWORD"] = self._prev_pass
+
+    def _login(self):
+        res = self.client.post(
+            "/api/login",
+            json={"username": "makan_admin", "password": "TestPass!2026"},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(res.json()["authenticated"])
+
+    def test_auth_gate_rejects_unauthenticated_and_allows_login_logout(self):
+        # 1. Protected routes reject unauthenticated access
+        self.assertEqual(self.client.get("/api/daily-recon").status_code, 401)
+        self.assertEqual(
+            self.client.post("/api/monthly-recon", json={"month": "2026-10"}).status_code,
+            401,
+        )
+        self.assertEqual(self.client.get("/api/recon-input-files").status_code, 401)
+
+        # 2. Invalid credentials rejected
+        bad = self.client.post(
+            "/api/login",
+            json={"username": "makan_admin", "password": "wrong"},
+        )
+        self.assertEqual(bad.status_code, 401)
+
+        # 3. Valid login unlocks protected endpoints
+        self._login()
+        status_res = self.client.get("/api/login")
+        self.assertTrue(status_res.json()["authenticated"])
+
+        # 4. Logout revokes access
+        out_res = self.client.post("/api/logout")
+        self.assertEqual(out_res.status_code, 200)
+        self.assertEqual(self.client.get("/api/daily-recon").status_code, 401)
 
     def test_health_endpoint(self):
         response = self.client.get("/api/health")
@@ -407,6 +456,7 @@ class TestPortalApiEndpoints(unittest.TestCase):
         self.assertEqual(data["status"], "healthy")
 
     def test_daily_recon_endpoint(self):
+        self._login()
         response = self.client.get("/api/daily-recon?refresh=true")
         self.assertEqual(response.status_code, 200)
         data = response.json()
@@ -415,6 +465,7 @@ class TestPortalApiEndpoints(unittest.TestCase):
         self.assertIn("location_comparison", data)
 
     def test_monthly_recon_endpoint(self):
+        self._login()
         response = self.client.post(
             "/api/monthly-recon",
             json={"month": "2026-10", "recon_mode": "all"},
@@ -426,6 +477,7 @@ class TestPortalApiEndpoints(unittest.TestCase):
         self.assertIn("comparisons", data)
 
     def test_recon_input_files_endpoint(self):
+        self._login()
         response = self.client.get("/api/recon-input-files")
         self.assertEqual(response.status_code, 200)
         data = response.json()

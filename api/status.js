@@ -5,6 +5,7 @@
  */
 
 const zlib = require("zlib");
+const { requireAuth } = require("./_auth");
 
 const REPO_OWNER = process.env.REPO_OWNER || "MAKAN-Comapny";
 const REPO_NAME = process.env.REPO_NAME || "SKIDATA_SCRAPER";
@@ -159,6 +160,10 @@ module.exports = async function handler(req, res) {
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
+  }
+
+  if (!requireAuth(req, res)) {
+    return;
   }
 
   const rawToken =

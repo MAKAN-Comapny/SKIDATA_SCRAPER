@@ -9,18 +9,92 @@ Serves:
   - GET  /api/health: Health check status
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from three_way_recon_engine import ThreeWayReconEngine
+
+COOKIE_NAME = "makan_recon_session"
+SESSION_TTL_SECONDS = 86400
+
+
+def _get_configured_credentials():
+    username = (os.getenv("PORTAL_USERNAME") or os.getenv("AUTH_USERNAME") or "").strip()
+    password = os.getenv("PORTAL_PASSWORD") or os.getenv("AUTH_PASSWORD") or ""
+    return username, password, bool(username and password)
+
+
+def _get_signing_secret() -> str:
+    explicit = os.getenv("PORTAL_AUTH_SECRET") or os.getenv("AUTH_SECRET") or ""
+    if explicit:
+        return explicit
+    username, password, _ = _get_configured_credentials()
+    return hashlib.sha256(f"makan-recon:{username}:{password}".encode("utf-8")).hexdigest()
+
+
+def _sign_session_token(username: str) -> str:
+    exp = int(time.time() * 1000) + SESSION_TTL_SECONDS * 1000
+    raw = json.dumps({"u": username, "exp": exp}).encode("utf-8")
+    payload = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(
+        _get_signing_secret().encode("utf-8"),
+        payload.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{payload}.{sig_b64}"
+
+
+def _verify_session_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
+    username, _, configured = _get_configured_credentials()
+    if not configured or not token or "." not in token:
+        return None
+    payload, sig = token.split(".", 1)
+    expected = hmac.new(
+        _get_signing_secret().encode("utf-8"),
+        payload.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
+    if not hmac.compare_digest(sig, expected_b64):
+        return None
+    try:
+        padded = payload + "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time() * 1000):
+            return None
+        if not hmac.compare_digest(str(data.get("u", "")), username):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _require_portal_auth(request: Request) -> Dict[str, Any]:
+    _, _, configured = _get_configured_credentials()
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Portal authentication is not configured. Set PORTAL_USERNAME and PORTAL_PASSWORD.",
+        )
+    token = request.cookies.get(COOKIE_NAME)
+    user = _verify_session_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return user
 
 logging.basicConfig(
     level=logging.INFO,
@@ -56,6 +130,53 @@ class MonthlyReconRequest(BaseModel):
     recon_mode: str = Field(default="all", description="Mode: all | skidata_vs_odoo | skidata_vs_fabric | fabric_vs_odoo")
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.get("/api/login")
+def check_auth_status(request: Request) -> Dict[str, Any]:
+    _, _, configured = _get_configured_credentials()
+    if not configured:
+        return {"authenticated": False, "configured": False}
+    user = _verify_session_token(request.cookies.get(COOKIE_NAME))
+    if not user:
+        return {"authenticated": False, "configured": True}
+    return {"authenticated": True, "configured": True, "username": user.get("u")}
+
+
+@app.post("/api/login")
+def login(req: LoginRequest, response: Response) -> Dict[str, Any]:
+    username, password, configured = _get_configured_credentials()
+    if not configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Portal authentication is not configured. Set PORTAL_USERNAME and PORTAL_PASSWORD.",
+        )
+    if not (
+        hmac.compare_digest(req.username.strip(), username)
+        and hmac.compare_digest(req.password, password)
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = _sign_session_token(username)
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"ok": True, "authenticated": True, "username": username}
+
+
+@app.post("/api/logout")
+def logout(response: Response) -> Dict[str, Any]:
+    response.delete_cookie(key=COOKIE_NAME, path="/")
+    return {"ok": True, "authenticated": False}
+
+
 @app.get("/api/health")
 def health_check() -> Dict[str, str]:
     return {
@@ -67,7 +188,10 @@ def health_check() -> Dict[str, str]:
 
 
 @app.get("/api/daily-recon")
-def get_daily_recon(refresh: bool = Query(default=False)) -> Dict[str, Any]:
+def get_daily_recon(
+    refresh: bool = Query(default=False),
+    _user: Dict[str, Any] = Depends(_require_portal_auth),
+) -> Dict[str, Any]:
     """
     Returns automated 15-day rolling reconciliation results across:
       1. SkiData vs. Odoo
@@ -96,7 +220,10 @@ def get_daily_recon(refresh: bool = Query(default=False)) -> Dict[str, Any]:
 
 
 @app.post("/api/monthly-recon")
-def post_monthly_recon(req: MonthlyReconRequest) -> Dict[str, Any]:
+def post_monthly_recon(
+    req: MonthlyReconRequest,
+    _user: Dict[str, Any] = Depends(_require_portal_auth),
+) -> Dict[str, Any]:
     """
     Executes on-demand monthly reconciliation for the specified month.
     Reads SkiData from SharePoint 'Recon_Input', Odoo via API, and Fabric Lakehouse.
@@ -115,7 +242,9 @@ def post_monthly_recon(req: MonthlyReconRequest) -> Dict[str, Any]:
 
 
 @app.get("/api/recon-input-files")
-def list_recon_input_files() -> Dict[str, Any]:
+def list_recon_input_files(
+    _user: Dict[str, Any] = Depends(_require_portal_auth),
+) -> Dict[str, Any]:
     """Lists files currently available in SharePoint 'Recon_Input' folder."""
     try:
         files = engine.sharepoint.list_folder_files("Recon_Input")

@@ -10,7 +10,30 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
 <body>
-  <div class="app-container">
+  <!-- AUTHENTICATION GATE (Single Username & Password) -->
+  <div id="loginOverlay" class="auth-overlay">
+    <div class="auth-card">
+      <div class="auth-header">
+        <div class="logo-badge" style="margin: 0 auto 14px;">MP</div>
+        <h2>Makan Parking - Reconciliation Hub</h2>
+        <p class="subtitle">Enter your username and password to continue</p>
+      </div>
+      <form id="loginForm" onsubmit="handleLoginSubmit(event)" autocomplete="on">
+        <div class="auth-field">
+          <label for="loginUsername">Username</label>
+          <input type="text" id="loginUsername" name="username" class="auth-input" required autocomplete="username" placeholder="Username" />
+        </div>
+        <div class="auth-field">
+          <label for="loginPassword">Password</label>
+          <input type="password" id="loginPassword" name="password" class="auth-input" required autocomplete="current-password" placeholder="Password" />
+        </div>
+        <div id="loginError" class="auth-error" style="display:none;"></div>
+        <button type="submit" id="loginSubmitBtn" class="btn btn-primary auth-submit-btn">Log In</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="dashboardContent" class="app-container" style="display:none;">
     <!-- Header -->
     <header class="app-header">
       <div class="header-left">
@@ -23,6 +46,7 @@
       <div class="header-right">
         <span class="status-pill live-pill"><span class="dot"></span> Live Sync</span>
         <button id="refreshDailyBtn" class="btn btn-secondary">🔄 Refresh Daily</button>
+        <button id="logoutBtn" class="btn btn-secondary" onclick="logoutPortal()" title="Log out">🚪 Log Out</button>
       </div>
     </header>
 

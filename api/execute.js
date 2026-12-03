@@ -4,6 +4,8 @@
  * Targets branch: feat/reconcile_15days
  */
 
+const { requireAuth, safeEqual } = require("./_auth");
+
 const REPO_OWNER = process.env.REPO_OWNER || "MAKAN-Comapny";
 const REPO_NAME = process.env.REPO_NAME || "SKIDATA_SCRAPER";
 const TARGET_BRANCH = process.env.TARGET_BRANCH || "feat/reconcile_15days";
@@ -16,6 +18,22 @@ module.exports = async function handler(req, res) {
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
+  }
+
+  // Allow external cron (/api/daily-cron) cleanly; require user session for interactive runs
+  const reqUrl = String(req.url || "");
+  const isDailyCronPath = req.method === "GET" && reqUrl.startsWith("/api/daily-cron");
+  if (isDailyCronPath) {
+    const cronSecret = process.env.CRON_SECRET || "";
+    if (cronSecret) {
+      const authHdr = String((req.headers && req.headers.authorization) || "").replace(/^Bearer\s+/i, "").trim();
+      const qToken = String((req.query && req.query.token) || "").trim();
+      if (!safeEqual(authHdr, cronSecret) && !safeEqual(qToken, cronSecret)) {
+        return res.status(401).json({ detail: "Invalid cron token" });
+      }
+    }
+  } else if (!requireAuth(req, res)) {
+    return;
   }
 
   // Handle both POST and GET (for scheduled cron jobs)
