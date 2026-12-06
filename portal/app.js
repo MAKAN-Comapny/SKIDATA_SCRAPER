@@ -146,7 +146,7 @@ async function loadDailyRecon(forceRefresh = false) {
   }
 
   // Set loading status in badges
-  ["skidataOdoo", "skidataFabric", "fabricOdoo"].forEach((key) => {
+  ["skidataOdoo", "skidataFabric", "fabricOdoo", "paidpassOdoo"].forEach((key) => {
     const metricsEl = document.getElementById(
       "metrics" + key.charAt(0).toUpperCase() + key.slice(1)
     );
@@ -197,9 +197,21 @@ async function loadDailyRecon(forceRefresh = false) {
       if (data.comparisons.fabric_vs_odoo) {
         renderComparisonSection("fabricOdoo", data.comparisons.fabric_vs_odoo, "Fabric", "Odoo");
       }
+      if (data.comparisons.paidpass_vs_odoo) {
+        renderComparisonSection("paidpassOdoo", data.comparisons.paidpass_vs_odoo, "PaidPass", "Odoo");
+      } else {
+        const metricsEl = document.getElementById("metricsPaidpassOdoo");
+        if (metricsEl) {
+          metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting PaidPass Sync</span>`;
+        }
+        const tbody = document.querySelector("#tablePaidpassOdoo tbody");
+        if (tbody) {
+          tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="color: var(--text-muted);">PaidPass comparison not included in this synced run yet. Trigger Daily Recon with PaidPass credentials configured.</td></tr>`;
+        }
+      }
     } else {
       // No report artifact yet from a 3-way recon run
-      ["skidataOdoo", "skidataFabric", "fabricOdoo"].forEach((key) => {
+      ["skidataOdoo", "skidataFabric", "fabricOdoo", "paidpassOdoo"].forEach((key) => {
         const metricsEl = document.getElementById(
           "metrics" + key.charAt(0).toUpperCase() + key.slice(1)
         );
@@ -229,7 +241,7 @@ async function loadDailyRecon(forceRefresh = false) {
     if (syncTimeEl) {
       syncTimeEl.textContent = `Sync status: Ready (Awaiting GitHub Actions trigger).`;
     }
-    ["skidataOdoo", "skidataFabric", "fabricOdoo"].forEach((key) => {
+    ["skidataOdoo", "skidataFabric", "fabricOdoo", "paidpassOdoo"].forEach((key) => {
       const metricsEl = document.getElementById(
         "metrics" + key.charAt(0).toUpperCase() + key.slice(1)
       );
@@ -589,6 +601,7 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
         skidata_vs_odoo: "SkiData vs. Live Odoo ERP",
         skidata_vs_fabric: "SkiData vs. Microsoft Fabric",
         fabric_vs_odoo: "Microsoft Fabric vs. Live Odoo ERP",
+        paidpass_vs_odoo: "PaidPass vs. Live Odoo ERP",
       };
       const title = titleMap[compKey] || compData.name;
       const summary = compData.summary || {};

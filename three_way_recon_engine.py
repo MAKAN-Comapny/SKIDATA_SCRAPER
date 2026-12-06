@@ -25,6 +25,7 @@ import pandas as pd
 
 from fabric_reader import FabricReader
 from odoo_reader import FACILITY_CODE_TO_MALL, OdooReader, resolve_mall_from_ticket_sequence
+from paidpass_reader import PaidPassReader
 from sharepoint_recon_io import SharePointReconIO
 from skidata_trans_processor import SkiDataTransactionProcessor
 
@@ -40,12 +41,29 @@ class ThreeWayReconEngine:
         fabric_reader: Optional[FabricReader] = None,
         odoo_reader: Optional[OdooReader] = None,
         sharepoint_io: Optional[SharePointReconIO] = None,
+        paidpass_reader: Optional[PaidPassReader] = None,
         mock_mode: bool = False,
     ):
         self.mock_mode = mock_mode or os.getenv("MOCK_RECON", "").lower() in ("true", "1", "yes")
         self.fabric = fabric_reader or FabricReader(mock_mode=self.mock_mode)
         self.odoo = odoo_reader or OdooReader(mock_mode=self.mock_mode)
         self.sharepoint = sharepoint_io or SharePointReconIO(mock_mode=self.mock_mode)
+        self.paidpass = paidpass_reader or PaidPassReader(mock_mode=self.mock_mode)
+
+    def _run_paidpass_vs_odoo(self, start_d: date, end_d: date) -> Optional[Dict[str, Any]]:
+        """Execute PaidPass API vs. Live Odoo (source=pass, service=paid_parking) comparison."""
+        if not self.paidpass.is_configured():
+            logger.info("PaidPass credentials not configured; skipping paidpass_vs_odoo comparison.")
+            return None
+        try:
+            df_paidpass = self.paidpass.fetch_tickets_for_date_range(start_d, end_d, paid_only=True)
+            df_pass_odoo = self.odoo.fetch_invoices_for_date_range(
+                start_d, end_d, source="pass", service="paid_parking"
+            )
+            return self._compare_datasets(df_paidpass, df_pass_odoo, "PaidPass", "Odoo")
+        except Exception as exc:
+            logger.warning(f"PaidPass vs Odoo reconciliation failed cleanly: {exc}", exc_info=True)
+            return None
 
     @staticmethod
     def _compare_datasets(
@@ -270,10 +288,11 @@ class ThreeWayReconEngine:
         else:
             df_fabric_odoo = df_fabric.copy()
 
-        # 4. Run the 3 Vectorized Comparisons
+        # 4. Run the 3 SkiData Vectorized Comparisons + PaidPass vs Odoo
         res_skidata_odoo = self._compare_datasets(df_skidata_odoo, df_odoo, "SkiData", "Odoo")
         res_skidata_fabric = self._compare_datasets(df_skidata_fabric, df_fabric, "SkiData", "Fabric")
         res_fabric_odoo = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
+        res_paidpass_odoo = self._run_paidpass_vs_odoo(start_d, end_d)
 
         # 4b. Compare Current vs Past 3 Weeks Tickets & Revenue by Location (from Live Odoo ERP)
         threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
@@ -294,6 +313,7 @@ class ThreeWayReconEngine:
             res_skidata_odoo=res_skidata_odoo,
             res_skidata_fabric=res_skidata_fabric,
             res_fabric_odoo=res_fabric_odoo,
+            res_paidpass_odoo=res_paidpass_odoo,
             location_comparison=location_comparison,
         )
 
@@ -304,6 +324,14 @@ class ThreeWayReconEngine:
         except Exception as e_up:
             logger.warning(f"SharePoint upload failed or mocked: {e_up}")
 
+        comparisons_json = {
+            "skidata_vs_odoo": self._format_result_for_json(res_skidata_odoo),
+            "skidata_vs_fabric": self._format_result_for_json(res_skidata_fabric),
+            "fabric_vs_odoo": self._format_result_for_json(res_fabric_odoo),
+        }
+        if res_paidpass_odoo is not None:
+            comparisons_json["paidpass_vs_odoo"] = self._format_result_for_json(res_paidpass_odoo)
+
         return {
             "mode": "daily_15days",
             "start_date": start_d.isoformat(),
@@ -312,11 +340,7 @@ class ThreeWayReconEngine:
             "report_file": report_filename,
             "report_path": report_path,
             "sharepoint_url": upload_result.get("webUrl", ""),
-            "comparisons": {
-                "skidata_vs_odoo": self._format_result_for_json(res_skidata_odoo),
-                "skidata_vs_fabric": self._format_result_for_json(res_skidata_fabric),
-                "fabric_vs_odoo": self._format_result_for_json(res_fabric_odoo),
-            },
+            "comparisons": comparisons_json,
             "location_comparison": location_comparison,
         }
 
@@ -534,68 +558,74 @@ class ThreeWayReconEngine:
 
         logger.info(f"Starting Monthly Reconciliation for {year_month} ({start_d} to {end_d}) [Mode={recon_mode}]...")
 
-        # 1. Fetch Monthly SkiData file from SharePoint folder 'Recon_Input'
-        if self.mock_mode:
-            logger.info("Mock mode active: Generating synthetic monthly SkiData dataset...")
-            df_skidata_raw = self.odoo._generate_mock_invoices(start_d, end_d)
-            df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
-        else:
-            monthly_file = self.sharepoint.get_monthly_file_from_recon_input(year_month, dest_dir="downloads")
-            if not monthly_file or not os.path.exists(monthly_file):
-                logger.warning(f"No monthly file found in Recon_Input for {year_month}. Checking local cache...")
-                # Fallback search local directory
-                candidates = [
-                    f for f in os.listdir(".")
-                    if year_month in f and "parking" in f.lower() and f.endswith(".xlsx")
-                ]
-                monthly_file = candidates[0] if candidates else None
-
-            if monthly_file and os.path.exists(monthly_file):
-                df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
-                    monthly_file, date_filter=(start_d, end_d)
-                )
-            else:
-                logger.info("No input file found; generating fallback monthly dataset...")
+        comparisons = {}
+        if recon_mode != "paidpass_vs_odoo":
+            # 1. Fetch Monthly SkiData file from SharePoint folder 'Recon_Input'
+            if self.mock_mode:
+                logger.info("Mock mode active: Generating synthetic monthly SkiData dataset...")
                 df_skidata_raw = self.odoo._generate_mock_invoices(start_d, end_d)
                 df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
-
-        # Transform SkiData
-        df_skidata_odoo = SkiDataTransactionProcessor.transform_for_odoo_comparison(df_skidata_raw)
-        df_skidata_fabric = SkiDataTransactionProcessor.prepare_for_fabric_comparison(df_skidata_raw)
-
-        # 2. Fetch Odoo Invoices for Month
-        df_odoo = self.odoo.fetch_invoices_for_date_range(start_d, end_d)
-
-        # 3. Fetch Fabric Data for Month
-        try:
-            if hasattr(self.fabric, "get_ticket_details_range"):
-                df_fabric = self.fabric.get_ticket_details_range(start_d, end_d)
             else:
-                df_fabric = self.fabric.get_ticket_details(start_d)
+                monthly_file = self.sharepoint.get_monthly_file_from_recon_input(year_month, dest_dir="downloads")
+                if not monthly_file or not os.path.exists(monthly_file):
+                    logger.warning(f"No monthly file found in Recon_Input for {year_month}. Checking local cache...")
+                    # Fallback search local directory
+                    candidates = [
+                        f for f in os.listdir(".")
+                        if year_month in f and "parking" in f.lower() and f.endswith(".xlsx")
+                    ]
+                    monthly_file = candidates[0] if candidates else None
 
-            if df_fabric.empty and self.mock_mode:
-                df_fabric = self.fabric._generate_mock_data("TICKETS")
-        except Exception:
-            df_fabric = self.fabric._generate_mock_data("TICKETS") if self.mock_mode else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment"])
+                if monthly_file and os.path.exists(monthly_file):
+                    df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
+                        monthly_file, date_filter=(start_d, end_d)
+                    )
+                else:
+                    logger.info("No input file found; generating fallback monthly dataset...")
+                    df_skidata_raw = self.odoo._generate_mock_invoices(start_d, end_d)
+                    df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
 
-        # Transform Fabric for Odoo comparison (Payment > 0 & deduplicate by Ticket_Number)
-        if not df_fabric.empty and "Payment" in df_fabric.columns:
-            df_fabric_odoo = (
-                df_fabric[df_fabric["Payment"] > 0]
-                .drop_duplicates(subset=["Ticket_Number"], keep="last")
-                .reset_index(drop=True)
-            )
-        else:
-            df_fabric_odoo = df_fabric.copy()
+            # Transform SkiData
+            df_skidata_odoo = SkiDataTransactionProcessor.transform_for_odoo_comparison(df_skidata_raw)
+            df_skidata_fabric = SkiDataTransactionProcessor.prepare_for_fabric_comparison(df_skidata_raw)
 
-        # 4. Execute Comparisons
-        comparisons = {}
-        if recon_mode in ("all", "skidata_vs_odoo"):
-            comparisons["skidata_vs_odoo"] = self._compare_datasets(df_skidata_odoo, df_odoo, "SkiData", "Odoo")
-        if recon_mode in ("all", "skidata_vs_fabric"):
-            comparisons["skidata_vs_fabric"] = self._compare_datasets(df_skidata_fabric, df_fabric, "SkiData", "Fabric")
-        if recon_mode in ("all", "fabric_vs_odoo"):
-            comparisons["fabric_vs_odoo"] = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
+            # 2. Fetch Odoo Invoices for Month
+            df_odoo = self.odoo.fetch_invoices_for_date_range(start_d, end_d)
+
+            # 3. Fetch Fabric Data for Month
+            try:
+                if hasattr(self.fabric, "get_ticket_details_range"):
+                    df_fabric = self.fabric.get_ticket_details_range(start_d, end_d)
+                else:
+                    df_fabric = self.fabric.get_ticket_details(start_d)
+
+                if df_fabric.empty and self.mock_mode:
+                    df_fabric = self.fabric._generate_mock_data("TICKETS")
+            except Exception:
+                df_fabric = self.fabric._generate_mock_data("TICKETS") if self.mock_mode else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment"])
+
+            # Transform Fabric for Odoo comparison (Payment > 0 & deduplicate by Ticket_Number)
+            if not df_fabric.empty and "Payment" in df_fabric.columns:
+                df_fabric_odoo = (
+                    df_fabric[df_fabric["Payment"] > 0]
+                    .drop_duplicates(subset=["Ticket_Number"], keep="last")
+                    .reset_index(drop=True)
+                )
+            else:
+                df_fabric_odoo = df_fabric.copy()
+
+            # 4. Execute SkiData Comparisons
+            if recon_mode in ("all", "skidata_vs_odoo"):
+                comparisons["skidata_vs_odoo"] = self._compare_datasets(df_skidata_odoo, df_odoo, "SkiData", "Odoo")
+            if recon_mode in ("all", "skidata_vs_fabric"):
+                comparisons["skidata_vs_fabric"] = self._compare_datasets(df_skidata_fabric, df_fabric, "SkiData", "Fabric")
+            if recon_mode in ("all", "fabric_vs_odoo"):
+                comparisons["fabric_vs_odoo"] = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
+
+        if recon_mode in ("all", "paidpass_vs_odoo"):
+            res_pp = self._run_paidpass_vs_odoo(start_d, end_d)
+            if res_pp is not None:
+                comparisons["paidpass_vs_odoo"] = res_pp
 
         # 5. Build and Upload Monthly Audit Excel
         os.makedirs(output_dir, exist_ok=True)
@@ -608,6 +638,7 @@ class ThreeWayReconEngine:
             res_skidata_odoo=comparisons.get("skidata_vs_odoo"),
             res_skidata_fabric=comparisons.get("skidata_vs_fabric"),
             res_fabric_odoo=comparisons.get("fabric_vs_odoo"),
+            res_paidpass_odoo=comparisons.get("paidpass_vs_odoo"),
         )
 
         upload_result = {}
@@ -662,6 +693,7 @@ class ThreeWayReconEngine:
         res_skidata_odoo: Optional[Dict[str, Any]] = None,
         res_skidata_fabric: Optional[Dict[str, Any]] = None,
         res_fabric_odoo: Optional[Dict[str, Any]] = None,
+        res_paidpass_odoo: Optional[Dict[str, Any]] = None,
         location_comparison: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Builds a formatted multi-tab Excel workbook with executive summary and detail tabs."""
@@ -696,7 +728,7 @@ class ThreeWayReconEngine:
         ws_exec.cell(row=4, column=7).font = sub_font
 
         row_idx = 5
-        active_comps = [c for c in [res_skidata_odoo, res_skidata_fabric, res_fabric_odoo] if c]
+        active_comps = [c for c in [res_skidata_odoo, res_skidata_fabric, res_fabric_odoo, res_paidpass_odoo] if c]
 
         for comp in active_comps:
             s = comp["summary"]

@@ -33,9 +33,15 @@ FACILITY_CODE_TO_MALL = {
     "5028": "06 - Al Noor Mall Madinah",
 }
 
+PASS_PREFIX_TO_MALL = {
+    "KALH": "Al-Hamra-KSA",
+    "OLA": "Olaya",
+    "ASM": "03 - Salam Mall Jeddah",
+}
+
 
 def resolve_mall_from_ticket_sequence(ticket_sequence: object) -> str:
-    """Resolves canonical Mall Name from a SKIDATA ticket_sequence."""
+    """Resolves canonical Mall Name from a SKIDATA or PaidPass ticket_sequence."""
     seq = str(ticket_sequence or "").strip()
     if len(seq) >= 14:
         fac = seq[10:14]
@@ -43,6 +49,10 @@ def resolve_mall_from_ticket_sequence(ticket_sequence: object) -> str:
             return FACILITY_CODE_TO_MALL[fac]
     for code, mall_name in FACILITY_CODE_TO_MALL.items():
         if f"10{code}" in seq:
+            return mall_name
+    upper_seq = seq.upper()
+    for prefix, mall_name in PASS_PREFIX_TO_MALL.items():
+        if upper_seq.startswith(prefix):
             return mall_name
     return "Unknown Mall"
 
@@ -73,16 +83,28 @@ class OdooReader:
         self.mock_mode = mock_mode or os.getenv("MOCK_ODOO", "").lower() in ("true", "1", "yes")
 
     def fetch_invoices_for_date_range(
-        self, from_date: date, to_date: date, limit: int = 2000
+        self,
+        from_date: date,
+        to_date: date,
+        limit: int = 2000,
+        source: str = "skidata",
+        service: Optional[str] = None,
     ) -> pd.DataFrame:
         """
         Fetches all posted and paid invoices between from_date and to_date.
         Uses day-by-day chunking and offset pagination (matching download_odoo_invoices.py)
         with retry backoff for transient gateway errors.
+
+        When source="pass", `service` defaults to "paid_parking" (supported: "paid_parking", "valet").
         """
+        source_norm = (source or "skidata").strip().lower()
+        service_norm = (service or ("paid_parking" if source_norm == "pass" else "")).strip().lower() or None
+
         if self.mock_mode:
-            logger.info("OdooReader running in MOCK MODE - generating synthetic Odoo invoice data.")
-            return self._generate_mock_invoices(from_date, to_date)
+            logger.info(
+                f"OdooReader running in MOCK MODE (source={source_norm}, service={service_norm}) - generating synthetic data."
+            )
+            return self._generate_mock_invoices(from_date, to_date, source=source_norm, service=service_norm)
 
         if not self.api_key:
             logger.error(
@@ -93,7 +115,9 @@ class OdooReader:
         all_invoices = []
 
         logger.info(
-            f"Querying Odoo API [{self.endpoint}] day-by-day for date range: {from_date} to {to_date}..."
+            f"Querying Odoo API [{self.endpoint}] (source={source_norm}"
+            + (f", service={service_norm}" if service_norm else "")
+            + f") day-by-day for date range: {from_date} to {to_date}..."
         )
 
         curr_date = from_date
@@ -104,12 +128,14 @@ class OdooReader:
 
             while True:
                 params = {
-                    "source": "skidata",
+                    "source": source_norm,
                     "from_date": date_str,
                     "to_date": date_str,
                     "limit": limit,
                     "offset": offset,
                 }
+                if service_norm:
+                    params["service"] = service_norm
                 resp = None
                 last_exc = None
                 for attempt in range(1, 4):
@@ -197,7 +223,13 @@ class OdooReader:
         df_clean["In_Time"] = df.get("in_time", "")
         df_clean["Out_Time"] = df.get("out_time", "")
         df_clean["Plate_Number"] = df.get("plate_number", "")
-        df_clean["Mall_Name"] = df_clean["Ticket_Number"].map(resolve_mall_from_ticket_sequence)
+        raw_place = df.get("parking_place", pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
+        fallback_mall = df_clean["Ticket_Number"].map(resolve_mall_from_ticket_sequence)
+        if source_norm == "skidata":
+            df_clean["Mall_Name"] = fallback_mall
+        else:
+            valid_place = ~raw_place.isin(["", "False", "false", "None", "nan"])
+            df_clean["Mall_Name"] = raw_place.where(valid_place, fallback_mall)
 
         # Filter out empty, 'False', or 'None' ticket sequences
         df_clean = df_clean[
@@ -205,12 +237,20 @@ class OdooReader:
         ].reset_index(drop=True)
         return df_clean
 
-    def get_daily_revenue_summary(self, from_date: date, to_date: date) -> pd.DataFrame:
+    def get_daily_revenue_summary(
+        self,
+        from_date: date,
+        to_date: date,
+        source: str = "skidata",
+        service: Optional[str] = None,
+    ) -> pd.DataFrame:
         """
         Aggregates Odoo invoices by Date into daily ticket counts and revenue.
         Returns DataFrame with columns: ['Date', 'Odoo_Tickets', 'Odoo_Revenue']
         """
-        df_invoices = self.fetch_invoices_for_date_range(from_date, to_date)
+        df_invoices = self.fetch_invoices_for_date_range(
+            from_date, to_date, source=source, service=service
+        )
         if df_invoices.empty:
             return pd.DataFrame(columns=["Date", "Odoo_Tickets", "Odoo_Revenue"])
 
@@ -226,10 +266,46 @@ class OdooReader:
         grouped["Odoo_Revenue"] = grouped["Odoo_Revenue"].astype(float)
         return grouped
 
-    def _generate_mock_invoices(self, from_date: date, to_date: date) -> pd.DataFrame:
+    def _generate_mock_invoices(
+        self,
+        from_date: date,
+        to_date: date,
+        source: str = "skidata",
+        service: Optional[str] = None,
+    ) -> pd.DataFrame:
         """Generates realistic mock invoice data for offline test mode."""
         rows = []
         curr = from_date
+        if (source or "skidata").lower() == "pass":
+            tkt_counter = 3700000
+            locations = [
+                ("KALHG986", "Al-Hamra-KSA"),
+                ("OLAG987", "Olaya"),
+                ("ASMG1217", "03 - Salam Mall Jeddah"),
+            ]
+            while curr <= to_date:
+                for i in range(15):
+                    tkt_counter += 1
+                    prefix, mall_name = locations[i % len(locations)]
+                    seq = f"{prefix}-{tkt_counter}"
+                    amount = 10.0 if (i % 3 != 0) else 20.0
+                    rows.append(
+                        {
+                            "Ticket_Number": seq,
+                            "Date": curr.isoformat(),
+                            "Invoice_Number": f"C-INV/2026/{tkt_counter:07d}",
+                            "Payment": amount,
+                            "State": "posted",
+                            "Payment_State": "paid",
+                            "In_Time": f"{curr} 10:00:00",
+                            "Out_Time": f"{curr} 11:30:00",
+                            "Plate_Number": f"ABC {100 + i}",
+                            "Mall_Name": mall_name,
+                        }
+                    )
+                curr += timedelta(days=1)
+            return pd.DataFrame(rows)
+
         tkt_counter = 100000
         fac_codes = list(FACILITY_CODE_TO_MALL.keys())
 

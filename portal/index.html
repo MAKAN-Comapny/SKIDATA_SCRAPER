@@ -40,7 +40,7 @@
         <div class="logo-badge">MP</div>
         <div>
           <h1>Makan Parking - Reconciliation Hub</h1>
-          <p class="subtitle">3-Way Parity Monitor: SkiData ⟷ Live Odoo ERP ⟷ Microsoft Fabric</p>
+          <p class="subtitle">Multi-Source Parity Monitor: SkiData &amp; PaidPass ⟷ Live Odoo ERP ⟷ Microsoft Fabric</p>
         </div>
       </div>
       <div class="header-right">
@@ -55,7 +55,7 @@
       <div class="section-header">
         <div>
           <h2>Automated Daily Reconciliation (15-Day Rolling)</h2>
-          <p class="section-desc">Automated cron parity checks comparing SharePoint (Ski Data 5), Live Odoo API, and Fabric Warehouse</p>
+          <p class="section-desc">Automated cron parity checks comparing SharePoint (Ski Data 5), PaidPass API, Live Odoo API, and Fabric Warehouse</p>
         </div>
         <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
           <span id="dailySyncTime" class="sync-timestamp">Loading latest sync...</span>
@@ -201,6 +201,50 @@
           </div>
         </div>
 
+        <!-- Accordion 4: PaidPass vs Odoo -->
+        <div class="accordion-item" id="accordionPaidpassOdoo">
+          <div class="accordion-header" onclick="toggleAccordion('paidpassOdoo')">
+            <div class="acc-title-group">
+              <span class="acc-icon">🅿️</span>
+              <div>
+                <h3>PaidPass vs. Live Odoo ERP</h3>
+                <span class="acc-desc">PaidPass API Tickets (api.getpass.me) vs. Posted &amp; Paid Odoo PASS Invoices (paid_parking)</span>
+              </div>
+            </div>
+            <div class="acc-metrics" id="metricsPaidpassOdoo">
+              <span class="badge badge-loading">Loading...</span>
+            </div>
+            <span class="acc-chevron">▼</span>
+          </div>
+          <div class="accordion-body" id="bodyPaidpassOdoo">
+            <div class="kpi-grid" id="kpiPaidpassOdoo"></div>
+            <div class="table-wrapper">
+              <table class="recon-table" id="tablePaidpassOdoo">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>PaidPass Tickets</th>
+                    <th>Odoo Invoices</th>
+                    <th>Diff (Tickets)</th>
+                    <th>PaidPass SAR</th>
+                    <th>Odoo SAR</th>
+                    <th>Diff (SAR)</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td colspan="8" class="text-center">Loading daily matrix...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="drilldown-box" id="drilldownPaidpassOdoo" style="display:none;">
+              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <p class="drilldown-desc">Tickets mismatched between PaidPass API and Odoo ERP:</p>
+              <div class="tickets-tag-cloud" id="tagsPaidpassOdoo"></div>
+            </div>
+          </div>
+        </div>
+
       </div>
     </section>
 
@@ -272,10 +316,11 @@
         <div class="control-group">
           <label for="reconTypeSelect">Database Comparison:</label>
           <select id="reconTypeSelect" class="form-select">
-            <option value="all">All 3 (SkiData ⟷ Odoo ⟷ Fabric)</option>
+            <option value="all">All Sources (SkiData &amp; PaidPass ⟷ Odoo ⟷ Fabric)</option>
             <option value="skidata_vs_odoo">SkiData vs. Live Odoo ERP</option>
             <option value="skidata_vs_fabric">SkiData vs. Microsoft Fabric</option>
             <option value="fabric_vs_odoo">Microsoft Fabric vs. Live Odoo</option>
+            <option value="paidpass_vs_odoo">PaidPass vs. Live Odoo ERP</option>
           </select>
         </div>
 

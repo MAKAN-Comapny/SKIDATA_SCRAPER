@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--recon-mode",
-        choices=["all", "skidata_vs_odoo", "skidata_vs_fabric", "fabric_vs_odoo"],
+        choices=["all", "skidata_vs_odoo", "skidata_vs_fabric", "fabric_vs_odoo", "paidpass_vs_odoo"],
         default="all",
         help="Comparison subset for monthly mode (default: 'all')",
     )

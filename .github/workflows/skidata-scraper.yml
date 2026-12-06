@@ -16,7 +16,7 @@ on:
           - historical
           - scrape-only
       recon_mode:
-        description: "Reconciliation comparison mode: 'all', 'skidata_vs_odoo', 'skidata_vs_fabric', 'fabric_vs_odoo'"
+        description: "Reconciliation comparison mode: 'all', 'skidata_vs_odoo', 'skidata_vs_fabric', 'fabric_vs_odoo', 'paidpass_vs_odoo'"
         required: false
         default: "all"
       month:
@@ -123,6 +123,8 @@ jobs:
           SHAREPOINT_SITE_NAME: ${{ secrets.SHAREPOINT_SITE_NAME }}
           ODOO_FUNCTION_KEY: ${{ secrets.ODOO_FUNCTION_KEY || secrets.ODOO_API_KEY_HEADER || secrets.AZURE_FUNCTION_KEY || secrets.AZURE_API_KEY }}
           ODOO_API_KEY_HEADER: ${{ secrets.ODOO_FUNCTION_KEY || secrets.ODOO_API_KEY_HEADER || secrets.AZURE_FUNCTION_KEY || secrets.AZURE_API_KEY }}
+          PAIDPASS_USERNAME: ${{ secrets.PAIDPASS_USERNAME || vars.PAIDPASS_USERNAME || secrets.PASS_USERNAME || vars.PASS_USERNAME }}
+          PAIDPASS_PASSWORD: ${{ secrets.PAIDPASS_PASSWORD || vars.PAIDPASS_PASSWORD || secrets.PASS_PASSWORD || vars.PASS_PASSWORD }}
           FABRIC_SCHEMA: "Skidata15"
           ANOMALY_THRESHOLD_PCT: "5.0"
           RECON_ALERT_RECIPIENTS: "sumit.dhankhar@makan.sa,karim.essam@makan.sa"
