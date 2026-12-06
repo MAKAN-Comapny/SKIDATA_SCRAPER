@@ -199,3 +199,45 @@ class TestOdooPassAndReconIntegration(unittest.TestCase):
                 self.assertIsNone(eng._run_paidpass_vs_odoo(date(2026, 12, 1), date(2026, 12, 1)))
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_location_comparison_includes_paidpass_malls(self):
+        """Verify Compare Current vs Past Tickets by Location includes SkiData + PaidPass malls."""
+        t_date = date(2026, 12, 5)
+        past_days = {"2026-11-28", "2026-11-21", "2026-11-14"}
+
+        def _fake_fetch_multi(from_d, to_d, limit=2000, source="skidata", service=None):
+            d_str = from_d.isoformat()
+            if source == "pass":
+                if d_str in past_days:
+                    return pd.DataFrame([
+                        {"Ticket_Number": f"KALHG986-{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "Al-Hamra-KSA"}
+                        for i in range(5)
+                    ] + [
+                        {"Ticket_Number": f"ASMG1217-{i}", "Date": d_str, "Payment": 15.0, "Mall_Name": "03 - Salam Mall Jeddah"}
+                        for i in range(4)
+                    ])
+                if d_str == "2026-12-05":
+                    # Al-Hamra steady (50 SAR), Salam Mall drops to 0 (-100% -> FLAGGED)
+                    return pd.DataFrame([
+                        {"Ticket_Number": f"KALHG986-{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "Al-Hamra-KSA"}
+                        for i in range(5)
+                    ])
+            else:
+                return pd.DataFrame([
+                    {"Ticket_Number": f"3307202010502400{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "01 - The View Mall Riyadh"}
+                    for i in range(5)
+                ])
+            return pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+
+        eng = ThreeWayReconEngine(mock_mode=True)
+        with patch.object(eng.odoo, "fetch_invoices_for_date_range", side_effect=_fake_fetch_multi):
+            comp = eng.compare_current_vs_past_by_location(target_date=t_date, threshold_pct=5.0)
+
+        mall_map = {r["mall_name"]: r for r in comp["rows"]}
+        self.assertIn("01 - The View Mall Riyadh", mall_map)
+        self.assertIn("Al-Hamra-KSA", mall_map)
+        self.assertIn("03 - Salam Mall Jeddah", mall_map)
+        self.assertIn("Olaya", mall_map)
+        self.assertFalse(mall_map["Al-Hamra-KSA"]["is_flagged"])
+        self.assertTrue(mall_map["03 - Salam Mall Jeddah"]["is_flagged"])
+        self.assertEqual(mall_map["03 - Salam Mall Jeddah"]["revenue_deviation_pct"], -100.0)

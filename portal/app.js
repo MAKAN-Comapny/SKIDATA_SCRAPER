@@ -280,7 +280,7 @@ function renderLocationComparison(locComp) {
   const threshold = locComp.threshold_pct ?? 5;
 
   if (descEl) {
-    descEl.textContent = `Live Odoo ERP comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
+    descEl.textContent = `Live Odoo ERP (SkiData + PaidPass) comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
   }
 
   const thCur = document.getElementById("thLocCurrent");

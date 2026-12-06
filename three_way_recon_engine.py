@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import calendar
+import inspect
 import logging
 import os
 from dataclasses import dataclass, field
@@ -24,7 +25,12 @@ from openpyxl.utils import get_column_letter
 import pandas as pd
 
 from fabric_reader import FabricReader
-from odoo_reader import FACILITY_CODE_TO_MALL, OdooReader, resolve_mall_from_ticket_sequence
+from odoo_reader import (
+    FACILITY_CODE_TO_MALL,
+    PASS_PREFIX_TO_MALL,
+    OdooReader,
+    resolve_mall_from_ticket_sequence,
+)
 from paidpass_reader import PaidPassReader
 from sharepoint_recon_io import SharePointReconIO
 from skidata_trans_processor import SkiDataTransactionProcessor
@@ -50,17 +56,50 @@ class ThreeWayReconEngine:
         self.sharepoint = sharepoint_io or SharePointReconIO(mock_mode=self.mock_mode)
         self.paidpass = paidpass_reader or PaidPassReader(mock_mode=self.mock_mode)
 
-    def _run_paidpass_vs_odoo(self, start_d: date, end_d: date) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _supports_pass_source(fetch_fn: Any) -> bool:
+        """Return True if fetch_fn (or its mock side_effect) accepts `source` kwarg."""
+        side_eff = getattr(fetch_fn, "side_effect", None)
+        target = side_eff if callable(side_eff) else fetch_fn
+        try:
+            sig = inspect.signature(target)
+        except (TypeError, ValueError):
+            return False
+        return "source" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+    def _fetch_pass_odoo_safe(self, start_d: date, end_d: date) -> pd.DataFrame:
+        """Fetch Odoo PASS paid_parking invoices cleanly without failing SkiData workflows on error."""
+        try:
+            fetch_fn = self.odoo.fetch_invoices_for_date_range
+            if not self._supports_pass_source(fetch_fn):
+                return pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+            return fetch_fn(start_d, end_d, source="pass", service="paid_parking")
+        except Exception as exc:
+            logger.warning(f"Odoo PASS (paid_parking) fetch failed cleanly: {exc}")
+            return pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+
+    def _run_paidpass_vs_odoo(
+        self,
+        start_d: date,
+        end_d: date,
+        df_pass_odoo: Optional[pd.DataFrame] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Execute PaidPass API vs. Live Odoo (source=pass, service=paid_parking) comparison."""
         if not self.paidpass.is_configured():
             logger.info("PaidPass credentials not configured; skipping paidpass_vs_odoo comparison.")
             return None
         try:
             df_paidpass = self.paidpass.fetch_tickets_for_date_range(start_d, end_d, paid_only=True)
-            df_pass_odoo = self.odoo.fetch_invoices_for_date_range(
-                start_d, end_d, source="pass", service="paid_parking"
+            df_odoo_pass = (
+                df_pass_odoo
+                if df_pass_odoo is not None
+                else self.odoo.fetch_invoices_for_date_range(
+                    start_d, end_d, source="pass", service="paid_parking"
+                )
             )
-            return self._compare_datasets(df_paidpass, df_pass_odoo, "PaidPass", "Odoo")
+            return self._compare_datasets(df_paidpass, df_odoo_pass, "PaidPass", "Odoo")
         except Exception as exc:
             logger.warning(f"PaidPass vs Odoo reconciliation failed cleanly: {exc}", exc_info=True)
             return None
@@ -292,14 +331,16 @@ class ThreeWayReconEngine:
         res_skidata_odoo = self._compare_datasets(df_skidata_odoo, df_odoo, "SkiData", "Odoo")
         res_skidata_fabric = self._compare_datasets(df_skidata_fabric, df_fabric, "SkiData", "Fabric")
         res_fabric_odoo = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
-        res_paidpass_odoo = self._run_paidpass_vs_odoo(start_d, end_d)
+        df_pass_odoo = self._fetch_pass_odoo_safe(start_d, end_d)
+        res_paidpass_odoo = self._run_paidpass_vs_odoo(start_d, end_d, df_pass_odoo=df_pass_odoo)
 
-        # 4b. Compare Current vs Past 3 Weeks Tickets & Revenue by Location (from Live Odoo ERP)
+        # 4b. Compare Current vs Past 3 Weeks Tickets & Revenue by Location (SkiData + PaidPass from Live Odoo ERP)
         threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
         location_comparison = self.compare_current_vs_past_by_location(
             target_date=end_d,
             threshold_pct=threshold_pct,
             df_odoo_cache=df_odoo,
+            df_pass_odoo_cache=df_pass_odoo,
         )
 
         # 5. Build Master Audit Excel Workbook
@@ -344,15 +385,57 @@ class ThreeWayReconEngine:
             "location_comparison": location_comparison,
         }
 
+    def _collect_odoo_frames_for_dates(
+        self,
+        eval_dates: List[date],
+        cache_df: Optional[pd.DataFrame],
+        source: str,
+        service: Optional[str] = None,
+    ) -> Dict[str, pd.DataFrame]:
+        """Populate per-date Odoo DataFrames from cache first, fetching only missing dates."""
+        frames: Dict[str, pd.DataFrame] = {}
+        if cache_df is not None and not cache_df.empty and "Date" in cache_df.columns:
+            cache_copy = cache_df.copy()
+            cache_copy["Date"] = cache_copy["Date"].astype(str).str.slice(0, 10)
+            cached_dates = set(cache_copy["Date"].unique())
+            for d in eval_dates:
+                d_str = d.isoformat()
+                if d_str in cached_dates:
+                    frames[d_str] = cache_copy[cache_copy["Date"] == d_str].copy()
+
+        fetch_fn = self.odoo.fetch_invoices_for_date_range
+        supports_source = self._supports_pass_source(fetch_fn)
+        for d in eval_dates:
+            d_str = d.isoformat()
+            if d_str not in frames:
+                if source == "skidata":
+                    df_day = fetch_fn(d, d)
+                elif supports_source:
+                    df_day = fetch_fn(d, d, source=source, service=service)
+                else:
+                    df_day = pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+
+                if df_day is not None and not df_day.empty:
+                    df_day = df_day.copy()
+                    df_day["Date"] = df_day["Date"].astype(str).str.slice(0, 10)
+                frames[d_str] = (
+                    df_day
+                    if df_day is not None
+                    else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+                )
+        return frames
+
     def compare_current_vs_past_by_location(
         self,
         target_date: Optional[date] = None,
         threshold_pct: float = 5.0,
         df_odoo_cache: Optional[pd.DataFrame] = None,
+        df_pass_odoo_cache: Optional[pd.DataFrame] = None,
+        include_paidpass: bool = True,
     ) -> Dict[str, Any]:
         """
         Compares target_date (default: latest completed AST day) mall-wise Odoo tickets &
-        revenue against the same weekday over the last 3 weeks (T-7, T-14, T-21).
+        revenue (SkiData + PaidPass) against the same weekday over the last 3 weeks (T-7, T-14, T-21).
         Flags any Mall or Total whose deviation exceeds threshold_pct (default: 5%).
         """
         t_date = target_date or (datetime.now(AST_TIMEZONE).date() - timedelta(days=1))
@@ -362,31 +445,39 @@ class ThreeWayReconEngine:
         eval_dates = [t_date, w1_date, w2_date, w3_date]
 
         logger.info(
-            f"Running Location Comparison (Odoo): {t_date} ({t_date.strftime('%a')}) "
+            f"Running Location Comparison (Odoo SkiData + PaidPass): {t_date} ({t_date.strftime('%a')}) "
             f"vs Past 3 Weeks [{w1_date}, {w2_date}, {w3_date}] (threshold=±{threshold_pct}%)"
         )
 
-        # Build cache by Date string from df_odoo_cache if available
-        frames_by_date: Dict[str, pd.DataFrame] = {}
-        cached_dates_present: set[str] = set()
-        if df_odoo_cache is not None and not df_odoo_cache.empty and "Date" in df_odoo_cache.columns:
-            cache_copy = df_odoo_cache.copy()
-            cache_copy["Date"] = cache_copy["Date"].astype(str).str.slice(0, 10)
-            cached_dates_present = set(cache_copy["Date"].unique())
-            for d in eval_dates:
-                d_str = d.isoformat()
-                if d_str in cached_dates_present:
-                    frames_by_date[d_str] = cache_copy[cache_copy["Date"] == d_str].copy()
+        skidata_frames = self._collect_odoo_frames_for_dates(
+            eval_dates, df_odoo_cache, source="skidata"
+        )
+        supports_pass = include_paidpass and (
+            df_pass_odoo_cache is not None
+            or self._supports_pass_source(self.odoo.fetch_invoices_for_date_range)
+        )
+        pass_frames: Dict[str, pd.DataFrame] = {}
+        if supports_pass:
+            try:
+                pass_frames = self._collect_odoo_frames_for_dates(
+                    eval_dates, df_pass_odoo_cache, source="pass", service="paid_parking"
+                )
+            except Exception as exc:
+                logger.warning(f"Skipping PaidPass locations in location comparison: {exc}")
+                pass_frames = {}
 
-        # Fetch only dates not already covered in df_odoo_cache (typically T-21)
+        frames_by_date: Dict[str, pd.DataFrame] = {}
         for d in eval_dates:
             d_str = d.isoformat()
-            if d_str not in frames_by_date:
-                df_day = self.odoo.fetch_invoices_for_date_range(d, d)
-                if not df_day.empty:
-                    df_day = df_day.copy()
-                    df_day["Date"] = df_day["Date"].astype(str).str.slice(0, 10)
-                frames_by_date[d_str] = df_day
+            parts = [
+                df for df in (skidata_frames.get(d_str), pass_frames.get(d_str))
+                if df is not None and not df.empty
+            ]
+            frames_by_date[d_str] = (
+                pd.concat(parts, ignore_index=True)
+                if parts
+                else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+            )
 
         def _agg_by_mall(df_day: Optional[pd.DataFrame]) -> Dict[str, Tuple[int, float]]:
             if df_day is None or df_day.empty:
@@ -413,6 +504,8 @@ class ThreeWayReconEngine:
         agg_w3 = _agg_by_mall(frames_by_date.get(w3_date.isoformat()))
 
         canonical_malls = sorted(set(FACILITY_CODE_TO_MALL.values()))
+        if supports_pass:
+            canonical_malls += sorted(set(PASS_PREFIX_TO_MALL.values()) - set(canonical_malls))
         extra_malls = sorted(
             (set(agg_t) | set(agg_w1) | set(agg_w2) | set(agg_w3)) - set(canonical_malls)
         )
