@@ -34,6 +34,13 @@ from odoo_reader import (
 from paidpass_reader import PaidPassReader
 from sharepoint_recon_io import SharePointReconIO
 from skidata_trans_processor import SkiDataTransactionProcessor
+from valet_reader import (
+    VALET_SITE_ID_TO_PROPERTY,
+    ValetReader,
+    compute_valet_gap,
+    is_excluded_valet_property,
+    resolve_valet_property,
+)
 
 logger = logging.getLogger("three_way_recon_engine")
 AST_TIMEZONE = timezone(timedelta(hours=3))
@@ -48,6 +55,7 @@ class ThreeWayReconEngine:
         odoo_reader: Optional[OdooReader] = None,
         sharepoint_io: Optional[SharePointReconIO] = None,
         paidpass_reader: Optional[PaidPassReader] = None,
+        valet_reader: Optional[ValetReader] = None,
         mock_mode: bool = False,
     ):
         self.mock_mode = mock_mode or os.getenv("MOCK_RECON", "").lower() in ("true", "1", "yes")
@@ -55,6 +63,7 @@ class ThreeWayReconEngine:
         self.odoo = odoo_reader or OdooReader(mock_mode=self.mock_mode)
         self.sharepoint = sharepoint_io or SharePointReconIO(mock_mode=self.mock_mode)
         self.paidpass = paidpass_reader or PaidPassReader(mock_mode=self.mock_mode)
+        self.valet = valet_reader or ValetReader(mock_mode=self.mock_mode)
 
     @staticmethod
     def _supports_pass_source(fetch_fn: Any) -> bool:
@@ -102,6 +111,22 @@ class ThreeWayReconEngine:
             return self._compare_datasets(df_paidpass, df_odoo_pass, "PaidPass", "Odoo")
         except Exception as exc:
             logger.warning(f"PaidPass vs Odoo reconciliation failed cleanly: {exc}", exc_info=True)
+            return None
+
+    def _run_valet_gap_recon(self, start_d: date, end_d: date) -> Optional[Dict[str, Any]]:
+        """Execute ticket-by-ticket PASS Valet vs. Odoo (source=pass, service=valet) gap recon."""
+        if not self.valet.is_configured():
+            logger.info("Valet credentials not configured; skipping valet_gap reconciliation.")
+            return None
+        try:
+            fetch_fn = self.odoo.fetch_invoices_for_date_range
+            if not self._supports_pass_source(fetch_fn):
+                return None
+            df_valet = self.valet.fetch_tickets_for_date_range(start_d, end_d)
+            df_odoo_valet = fetch_fn(start_d, end_d, source="pass", service="valet")
+            return compute_valet_gap(df_valet, df_odoo_valet)
+        except Exception as exc:
+            logger.warning(f"Valet Gap reconciliation failed cleanly: {exc}", exc_info=True)
             return None
 
     @staticmethod
@@ -333,6 +358,7 @@ class ThreeWayReconEngine:
         res_fabric_odoo = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
         df_pass_odoo = self._fetch_pass_odoo_safe(start_d, end_d)
         res_paidpass_odoo = self._run_paidpass_vs_odoo(start_d, end_d, df_pass_odoo=df_pass_odoo)
+        valet_gap = self._run_valet_gap_recon(start_d, end_d)
 
         # 4b. Compare Current vs Past 3 Weeks Tickets & Revenue by Location (SkiData + PaidPass from Live Odoo ERP)
         threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
@@ -356,6 +382,7 @@ class ThreeWayReconEngine:
             res_fabric_odoo=res_fabric_odoo,
             res_paidpass_odoo=res_paidpass_odoo,
             location_comparison=location_comparison,
+            valet_gap=valet_gap,
         )
 
         # 6. Upload to SharePoint folder 'Recon_Output(Daily + Monthly)'
@@ -373,7 +400,7 @@ class ThreeWayReconEngine:
         if res_paidpass_odoo is not None:
             comparisons_json["paidpass_vs_odoo"] = self._format_result_for_json(res_paidpass_odoo)
 
-        return {
+        payload_out: Dict[str, Any] = {
             "mode": "daily_15days",
             "start_date": start_d.isoformat(),
             "end_date": end_d.isoformat(),
@@ -384,6 +411,9 @@ class ThreeWayReconEngine:
             "comparisons": comparisons_json,
             "location_comparison": location_comparison,
         }
+        if valet_gap is not None:
+            payload_out["valet_gap"] = valet_gap
+        return payload_out
 
     def _collect_odoo_frames_for_dates(
         self,
@@ -425,17 +455,37 @@ class ThreeWayReconEngine:
                 )
         return frames
 
+    @staticmethod
+    def _normalize_valet_location_frame(df_valet: Optional[pd.DataFrame]) -> pd.DataFrame:
+        """Normalize Odoo Valet rows for location comparison, excluding 0-amount & non-reportable properties."""
+        empty = pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+        if df_valet is None or df_valet.empty:
+            return empty
+        work = df_valet.copy()
+        if "Payment" in work.columns:
+            work["Payment"] = pd.to_numeric(work["Payment"], errors="coerce").fillna(0.0)
+            work = work[work["Payment"] > 0.0].copy()
+        if work.empty:
+            return empty
+        raw_mall = work.get("Mall_Name", pd.Series("", index=work.index))
+        work["Mall_Name"] = [resolve_valet_property(title=m) for m in raw_mall]
+        keep_mask = ~work["Mall_Name"].map(is_excluded_valet_property)
+        work = work[keep_mask].reset_index(drop=True)
+        return work if not work.empty else empty
+
     def compare_current_vs_past_by_location(
         self,
         target_date: Optional[date] = None,
         threshold_pct: float = 5.0,
         df_odoo_cache: Optional[pd.DataFrame] = None,
         df_pass_odoo_cache: Optional[pd.DataFrame] = None,
+        df_valet_odoo_cache: Optional[pd.DataFrame] = None,
         include_paidpass: bool = True,
+        include_valet: bool = True,
     ) -> Dict[str, Any]:
         """
         Compares target_date (default: latest completed AST day) mall-wise Odoo tickets &
-        revenue (SkiData + PaidPass) against the same weekday over the last 3 weeks (T-7, T-14, T-21).
+        revenue (SkiData + PaidPass + Valet) against the same weekday over the last 3 weeks (T-7, T-14, T-21).
         Flags any Mall or Total whose deviation exceeds threshold_pct (default: 5%).
         """
         t_date = target_date or (datetime.now(AST_TIMEZONE).date() - timedelta(days=1))
@@ -445,7 +495,7 @@ class ThreeWayReconEngine:
         eval_dates = [t_date, w1_date, w2_date, w3_date]
 
         logger.info(
-            f"Running Location Comparison (Odoo SkiData + PaidPass): {t_date} ({t_date.strftime('%a')}) "
+            f"Running Location Comparison (Odoo SkiData + PaidPass + Valet): {t_date} ({t_date.strftime('%a')}) "
             f"vs Past 3 Weeks [{w1_date}, {w2_date}, {w3_date}] (threshold=±{threshold_pct}%)"
         )
 
@@ -466,11 +516,29 @@ class ThreeWayReconEngine:
                 logger.warning(f"Skipping PaidPass locations in location comparison: {exc}")
                 pass_frames = {}
 
+        supports_valet = include_valet and (
+            df_valet_odoo_cache is not None
+            or self._supports_pass_source(self.odoo.fetch_invoices_for_date_range)
+        )
+        valet_frames: Dict[str, pd.DataFrame] = {}
+        if supports_valet:
+            try:
+                raw_valet_frames = self._collect_odoo_frames_for_dates(
+                    eval_dates, df_valet_odoo_cache, source="pass", service="valet"
+                )
+                valet_frames = {
+                    d_str: self._normalize_valet_location_frame(df_v)
+                    for d_str, df_v in raw_valet_frames.items()
+                }
+            except Exception as exc:
+                logger.warning(f"Skipping Valet locations in location comparison: {exc}")
+                valet_frames = {}
+
         frames_by_date: Dict[str, pd.DataFrame] = {}
         for d in eval_dates:
             d_str = d.isoformat()
             parts = [
-                df for df in (skidata_frames.get(d_str), pass_frames.get(d_str))
+                df for df in (skidata_frames.get(d_str), pass_frames.get(d_str), valet_frames.get(d_str))
                 if df is not None and not df.empty
             ]
             frames_by_date[d_str] = (
@@ -506,6 +574,11 @@ class ThreeWayReconEngine:
         canonical_malls = sorted(set(FACILITY_CODE_TO_MALL.values()))
         if supports_pass:
             canonical_malls += sorted(set(PASS_PREFIX_TO_MALL.values()) - set(canonical_malls))
+        if supports_valet:
+            valet_malls = {
+                m for m in VALET_SITE_ID_TO_PROPERTY.values() if not is_excluded_valet_property(m)
+            }
+            canonical_malls += sorted(valet_malls - set(canonical_malls))
         extra_malls = sorted(
             (set(agg_t) | set(agg_w1) | set(agg_w2) | set(agg_w3)) - set(canonical_malls)
         )
@@ -652,7 +725,7 @@ class ThreeWayReconEngine:
         logger.info(f"Starting Monthly Reconciliation for {year_month} ({start_d} to {end_d}) [Mode={recon_mode}]...")
 
         comparisons = {}
-        if recon_mode != "paidpass_vs_odoo":
+        if recon_mode not in ("paidpass_vs_odoo", "valet_gap"):
             # 1. Fetch Monthly SkiData file from SharePoint folder 'Recon_Input'
             if self.mock_mode:
                 logger.info("Mock mode active: Generating synthetic monthly SkiData dataset...")
@@ -720,6 +793,10 @@ class ThreeWayReconEngine:
             if res_pp is not None:
                 comparisons["paidpass_vs_odoo"] = res_pp
 
+        valet_gap = None
+        if recon_mode in ("all", "valet_gap"):
+            valet_gap = self._run_valet_gap_recon(start_d, end_d)
+
         # 5. Build and Upload Monthly Audit Excel
         os.makedirs(output_dir, exist_ok=True)
         report_filename = f"Monthly_Reconciliation_{year_month}_{recon_mode}.xlsx"
@@ -732,6 +809,7 @@ class ThreeWayReconEngine:
             res_skidata_fabric=comparisons.get("skidata_vs_fabric"),
             res_fabric_odoo=comparisons.get("fabric_vs_odoo"),
             res_paidpass_odoo=comparisons.get("paidpass_vs_odoo"),
+            valet_gap=valet_gap,
         )
 
         upload_result = {}
@@ -740,7 +818,7 @@ class ThreeWayReconEngine:
         except Exception as e_up:
             logger.warning(f"SharePoint upload failed or mocked: {e_up}")
 
-        return {
+        monthly_out: Dict[str, Any] = {
             "mode": "monthly",
             "month": year_month,
             "start_date": start_d.isoformat(),
@@ -752,6 +830,9 @@ class ThreeWayReconEngine:
                 k: self._format_result_for_json(v) for k, v in comparisons.items()
             },
         }
+        if valet_gap is not None:
+            monthly_out["valet_gap"] = valet_gap
+        return monthly_out
 
     @staticmethod
     def _format_result_for_json(res: Dict[str, Any]) -> Dict[str, Any]:
@@ -788,6 +869,7 @@ class ThreeWayReconEngine:
         res_fabric_odoo: Optional[Dict[str, Any]] = None,
         res_paidpass_odoo: Optional[Dict[str, Any]] = None,
         location_comparison: Optional[Dict[str, Any]] = None,
+        valet_gap: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Builds a formatted multi-tab Excel workbook with executive summary and detail tabs."""
         wb = openpyxl.Workbook()
@@ -938,6 +1020,97 @@ class ThreeWayReconEngine:
                 max_len = max(len(str(cell.value or "")) for cell in col)
                 col_letter = get_column_letter(col[0].column)
                 ws_loc.column_dimensions[col_letter].width = max(max_len + 3, 14)
+
+        # Add Valet Gap By Property & Ticket Drilldown tabs when available
+        if valet_gap and valet_gap.get("by_property"):
+            ws_vp = wb.create_sheet(title="Valet_Gap_By_Property")
+            ws_vp.cell(row=1, column=1, value="PASS Valet vs. Live Odoo ERP - Gap by Property").font = header_font
+            vp_cols = [
+                "Property",
+                "PASS Tickets",
+                "PASS SAR",
+                "Odoo Invoices",
+                "Odoo SAR",
+                "Matched",
+                "Missing",
+                "Duplicate",
+                "Wrong Amount",
+                "Wrong Day",
+                "Extra in Odoo",
+                "Net Diff",
+                "Status",
+            ]
+            for c_idx, c_name in enumerate(vp_cols, start=1):
+                cell = ws_vp.cell(row=3, column=c_idx, value=c_name)
+                cell.fill = fill_navy
+                cell.font = sub_font
+
+            for r_off, r in enumerate(valet_gap["by_property"], start=4):
+                vals = [
+                    r["property_name"],
+                    r["pass_tickets"],
+                    r["pass_revenue"],
+                    r["odoo_invoices"],
+                    r["odoo_revenue"],
+                    r["matched"],
+                    r["missing"],
+                    r["duplicate"],
+                    r["wrong_amount"],
+                    r["wrong_day"],
+                    r["extra_in_odoo"],
+                    r["net_diff"],
+                    r["status"],
+                ]
+                r_fill = fill_green if r["gap_total"] == 0 else fill_amber
+                for c_idx, v in enumerate(vals, start=1):
+                    cell = ws_vp.cell(row=r_off, column=c_idx, value=v)
+                    cell.fill = r_fill
+                    if r.get("is_total"):
+                        cell.font = Font(bold=True)
+
+            for col in ws_vp.columns:
+                max_len = max(len(str(cell.value or "")) for cell in col)
+                col_letter = get_column_letter(col[0].column)
+                ws_vp.column_dimensions[col_letter].width = max(max_len + 3, 14)
+
+            if valet_gap.get("gap_tickets_sample"):
+                ws_vt = wb.create_sheet(title="Valet_Gap_Tickets")
+                ws_vt.cell(row=1, column=1, value="Valet Gap Ticket-Level Drilldown").font = header_font
+                vt_cols = [
+                    "Gap Type",
+                    "Property",
+                    "Ticket Sequence",
+                    "PASS Date",
+                    "Odoo Date",
+                    "PASS SAR",
+                    "Odoo SAR",
+                    "Odoo Invoice",
+                    "Detail",
+                ]
+                for c_idx, c_name in enumerate(vt_cols, start=1):
+                    cell = ws_vt.cell(row=3, column=c_idx, value=c_name)
+                    cell.fill = fill_navy
+                    cell.font = sub_font
+
+                for r_off, t in enumerate(valet_gap["gap_tickets_sample"], start=4):
+                    t_vals = [
+                        t.get("gap_type", ""),
+                        t.get("property_name", ""),
+                        t.get("ticket_sequence", ""),
+                        t.get("pass_date", ""),
+                        t.get("odoo_date", ""),
+                        t.get("pass_amount", 0.0),
+                        t.get("odoo_amount", 0.0),
+                        t.get("invoice_number", ""),
+                        t.get("detail", ""),
+                    ]
+                    for c_idx, v in enumerate(t_vals, start=1):
+                        ws_vt.cell(row=r_off, column=c_idx, value=v)
+
+                for col in ws_vt.columns:
+                    max_len = max(len(str(cell.value or "")) for cell in col)
+                    col_letter = get_column_letter(col[0].column)
+                    ws_vt.column_dimensions[col_letter].width = max(max_len + 3, 14)
 
         wb.save(file_path)
         logger.info(f"Reconciliation Excel workbook saved: {file_path}")

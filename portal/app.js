@@ -233,7 +233,8 @@ async function loadDailyRecon(forceRefresh = false) {
       firstAcc.classList.add("open");
     }
 
-    // Render "Compare Current vs Past Tickets by Location"
+    // Render PASS Valet Gap Recon + "Compare Current vs Past Tickets by Location"
+    renderValetGapSection(data.valet_gap);
     renderLocationComparison(data.location_comparison);
 
   } catch (err) {
@@ -249,8 +250,143 @@ async function loadDailyRecon(forceRefresh = false) {
         metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting Sync</span>`;
       }
     });
+    renderValetGapSection(null);
     renderLocationComparison(null);
   }
+}
+
+let cachedValetGapTickets = [];
+
+function renderValetGapSection(valetGap) {
+  const metricsEl = document.getElementById("metricsValetGap");
+  const kpiEl = document.getElementById("kpiValetGap");
+  const tableEl = document.getElementById("tableValetGap");
+  const drilldownEl = document.getElementById("drilldownValetGap");
+  const propFilter = document.getElementById("valetPropFilter");
+
+  if (!tableEl) return;
+  const tbody = tableEl.querySelector("tbody");
+
+  if (!valetGap || !Array.isArray(valetGap.by_property) || valetGap.by_property.length === 0) {
+    if (metricsEl) {
+      metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting Valet Sync</span>`;
+    }
+    if (kpiEl) kpiEl.innerHTML = "";
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="10" class="text-center" style="color: var(--text-muted);">Valet gap data not included in this synced run yet. Trigger Daily Recon with Valet/PaidPass credentials configured.</td></tr>`;
+    }
+    if (drilldownEl) drilldownEl.style.display = "none";
+    return;
+  }
+
+  const s = valetGap.summary || {};
+  const isParity = (s.total_gap_tickets || 0) === 0;
+  if (metricsEl) {
+    const badgeClass = isParity ? "badge-match" : ((s.total_gap_tickets || 0) > 25 ? "badge-mismatch" : "badge-warning");
+    const badgeText = isParity
+      ? `✅ 100% Parity (${s.matched_count || 0} Matched)`
+      : `⚠️ ${s.parity_percentage || 0}% Parity (${s.total_gap_tickets || 0} Gap Tickets)`;
+    metricsEl.innerHTML = `<span class="badge ${badgeClass}">${badgeText}</span>`;
+  }
+
+  if (kpiEl) {
+    kpiEl.innerHTML = `
+      <div class="kpi-chip">
+        <div class="kpi-chip-title">PASS Valet Tickets</div>
+        <div class="kpi-chip-value">${Number(s.pass_tickets || 0).toLocaleString()}</div>
+      </div>
+      <div class="kpi-chip">
+        <div class="kpi-chip-title">Odoo Valet Invoices</div>
+        <div class="kpi-chip-value">${Number(s.odoo_invoices || 0).toLocaleString()}</div>
+      </div>
+      <div class="kpi-chip">
+        <div class="kpi-chip-title">Missing in Odoo</div>
+        <div class="kpi-chip-value" style="color:${(s.missing_count || 0) > 0 ? '#dc2626' : '#059669'};">${s.missing_count || 0}</div>
+      </div>
+      <div class="kpi-chip">
+        <div class="kpi-chip-title">Dup / Amt / Day / Extra</div>
+        <div class="kpi-chip-value">${s.duplicate_count || 0} / ${s.wrong_amount_count || 0} / ${s.wrong_day_count || 0} / ${s.extra_in_odoo_count || 0}</div>
+      </div>
+    `;
+  }
+
+  if (tbody) {
+    const fmtSar = (v) => Number(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    tbody.innerHTML = valetGap.by_property.map((r) => {
+      const cls = r.is_total ? "row-total" : "";
+      const badgeCls = r.gap_total === 0 ? "badge-match" : "badge-mismatch";
+      const clickAttr = r.is_total ? "" : `style="cursor:pointer;" onclick="selectValetProperty('${String(r.property_name).replace(/'/g, "\\'")}')"`;
+      return `
+        <tr class="${cls}" ${clickAttr}>
+          <td><strong>${r.property_name}</strong></td>
+          <td>${Number(r.pass_tickets || 0).toLocaleString()}<span class="sub-metric">${fmtSar(r.pass_revenue)} SAR</span></td>
+          <td>${Number(r.odoo_invoices || 0).toLocaleString()}<span class="sub-metric">${fmtSar(r.odoo_revenue)} SAR</span></td>
+          <td>${Number(r.matched || 0).toLocaleString()}</td>
+          <td style="${r.missing > 0 ? 'font-weight:700; color:#dc2626;' : ''}">${r.missing || 0}</td>
+          <td style="${r.duplicate > 0 ? 'font-weight:700; color:#b45309;' : ''}">${r.duplicate || 0}</td>
+          <td style="${r.wrong_amount > 0 ? 'font-weight:700; color:#b45309;' : ''}">${r.wrong_amount || 0}</td>
+          <td style="${r.wrong_day > 0 ? 'font-weight:700; color:#b45309;' : ''}">${r.wrong_day || 0}</td>
+          <td style="${r.extra_in_odoo > 0 ? 'font-weight:700; color:#b45309;' : ''}">${r.extra_in_odoo || 0}</td>
+          <td><span class="badge ${badgeCls}">${r.status}</span></td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  cachedValetGapTickets = Array.isArray(valetGap.gap_tickets_sample) ? valetGap.gap_tickets_sample : [];
+  if (propFilter) {
+    const props = valetGap.by_property.filter(r => !r.is_total && r.gap_total > 0).map(r => r.property_name);
+    propFilter.innerHTML = `<option value="ALL">All Properties</option>` +
+      props.map(p => `<option value="${p}">${p}</option>`).join("");
+  }
+
+  if (drilldownEl) {
+    drilldownEl.style.display = cachedValetGapTickets.length > 0 ? "block" : "none";
+  }
+  filterValetGapTickets();
+}
+
+function selectValetProperty(propName) {
+  const propFilter = document.getElementById("valetPropFilter");
+  if (propFilter) {
+    propFilter.value = propName;
+    filterValetGapTickets();
+  }
+}
+
+function filterValetGapTickets() {
+  const tableEl = document.getElementById("tableValetGapTickets");
+  if (!tableEl) return;
+  const tbody = tableEl.querySelector("tbody");
+  if (!tbody) return;
+
+  const propVal = (document.getElementById("valetPropFilter") || {}).value || "ALL";
+  const typeVal = (document.getElementById("valetTypeFilter") || {}).value || "ALL";
+
+  const filtered = cachedValetGapTickets.filter((t) => {
+    if (propVal !== "ALL" && t.property_name !== propVal) return false;
+    if (typeVal !== "ALL" && t.gap_type !== typeVal) return false;
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="9" class="text-center" style="color: var(--text-muted);">No matching gap tickets.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered.map((t) => `
+    <tr>
+      <td><span class="badge ${t.gap_type === 'missing' ? 'badge-mismatch' : 'badge-warning'}">${t.gap_type}</span></td>
+      <td>${t.property_name || ""}</td>
+      <td><code>${t.ticket_sequence || ""}</code></td>
+      <td>${t.pass_date || "-"}</td>
+      <td>${t.odoo_date || "-"}</td>
+      <td>${Number(t.pass_amount || 0).toFixed(2)}</td>
+      <td>${Number(t.odoo_amount || 0).toFixed(2)}</td>
+      <td>${t.invoice_number || "-"}</td>
+      <td>${t.detail || ""}</td>
+    </tr>
+  `).join("");
 }
 
 /**
@@ -280,7 +416,7 @@ function renderLocationComparison(locComp) {
   const threshold = locComp.threshold_pct ?? 5;
 
   if (descEl) {
-    descEl.textContent = `Live Odoo ERP (SkiData + PaidPass) comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
+    descEl.textContent = `Live Odoo ERP (SkiData + PaidPass + Valet) comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
   }
 
   const thCur = document.getElementById("thLocCurrent");
@@ -695,6 +831,55 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
 
       comparisonsWrapper.appendChild(card);
     });
+  }
+
+  if (comparisonsWrapper && result.valet_gap && Array.isArray(result.valet_gap.by_property)) {
+    const vg = result.valet_gap;
+    const s = vg.summary || {};
+    const isParity = (s.total_gap_tickets || 0) === 0;
+    const card = document.createElement("div");
+    card.className = "accordion-item open";
+    card.style.marginTop = "20px";
+    card.innerHTML = `
+      <div class="accordion-header" style="cursor: default;">
+        <div class="acc-title-group">
+          <span class="acc-icon">🚘</span>
+          <div>
+            <h3>${vg.title || "PASS Valet Gap Recon (Per Property)"}</h3>
+            <span class="acc-desc">Ticket-by-ticket breakdown: Missing, Duplicate, Wrong Amount, Wrong Day, Extra in Odoo</span>
+          </div>
+        </div>
+        <div class="acc-metrics">
+          <span class="badge ${isParity ? 'badge-match' : 'badge-warning'}">
+            ${isParity ? '✅ 100% Parity' : `⚠️ ${s.total_gap_tickets || 0} Gap Tickets`}
+          </span>
+        </div>
+      </div>
+      <div class="accordion-body" style="display: block;">
+        <div class="table-wrapper">
+          <table class="recon-table">
+            <thead>
+              <tr>
+                <th>Property</th><th>PASS</th><th>Odoo</th><th>Matched</th>
+                <th>Missing</th><th>Dup</th><th>Wrong Amt</th><th>Wrong Day</th><th>Extra</th><th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${vg.by_property.map(r => `
+                <tr class="${r.is_total ? 'row-total' : ''}">
+                  <td><strong>${r.property_name}</strong></td>
+                  <td>${r.pass_tickets}</td><td>${r.odoo_invoices}</td><td>${r.matched}</td>
+                  <td>${r.missing}</td><td>${r.duplicate}</td><td>${r.wrong_amount}</td>
+                  <td>${r.wrong_day}</td><td>${r.extra_in_odoo}</td>
+                  <td><span class="badge ${r.gap_total === 0 ? 'badge-match' : 'badge-warning'}">${r.status}</span></td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    comparisonsWrapper.appendChild(card);
   }
 }
 

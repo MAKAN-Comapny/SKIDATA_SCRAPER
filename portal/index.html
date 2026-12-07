@@ -245,6 +245,86 @@
           </div>
         </div>
 
+        <!-- Accordion 5: PASS Valet Gap Recon -->
+        <div class="accordion-item" id="accordionValetGap">
+          <div class="accordion-header" onclick="toggleAccordion('valetGap')">
+            <div class="acc-title-group">
+              <span class="acc-icon">🚘</span>
+              <div>
+                <h3>PASS Valet Gap Recon (Per Property)</h3>
+                <span class="acc-desc">Ticket-by-ticket PASS Valet API vs. Live Odoo Valet (Missing, Duplicate, Wrong Amount, Wrong Day, Extra)</span>
+              </div>
+            </div>
+            <div class="acc-metrics" id="metricsValetGap">
+              <span class="badge badge-loading">Loading...</span>
+            </div>
+            <span class="acc-chevron">▼</span>
+          </div>
+          <div class="accordion-body" id="bodyValetGap">
+            <div class="kpi-grid" id="kpiValetGap"></div>
+            <div class="table-wrapper">
+              <table class="recon-table" id="tableValetGap">
+                <thead>
+                  <tr>
+                    <th>Property</th>
+                    <th>PASS Valet</th>
+                    <th>Odoo Valet</th>
+                    <th>Matched</th>
+                    <th>Missing</th>
+                    <th>Duplicate</th>
+                    <th>Wrong Amt</th>
+                    <th>Wrong Day</th>
+                    <th>Extra Odoo</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td colspan="10" class="text-center">Loading valet gap matrix...</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="drilldown-box" id="drilldownValetGap" style="display:none;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+                <div>
+                  <h4 style="margin:0;">⚠️ Valet Gap Ticket Drill-Down</h4>
+                  <p class="drilldown-desc" style="margin:2px 0 0 0;">Click a property row or filter below to inspect exact gap tickets:</p>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  <select id="valetPropFilter" class="form-select" style="padding:4px 8px; font-size:12px;" onchange="filterValetGapTickets()">
+                    <option value="ALL">All Properties</option>
+                  </select>
+                  <select id="valetTypeFilter" class="form-select" style="padding:4px 8px; font-size:12px;" onchange="filterValetGapTickets()">
+                    <option value="ALL">All Gap Types</option>
+                    <option value="missing">Missing in Odoo</option>
+                    <option value="duplicate">Duplicate</option>
+                    <option value="wrong_amount">Wrong Amount</option>
+                    <option value="wrong_day">Wrong Day</option>
+                    <option value="extra_in_odoo">Extra in Odoo</option>
+                  </select>
+                </div>
+              </div>
+              <div class="table-wrapper" style="max-height: 320px; overflow-y: auto;">
+                <table class="recon-table" id="tableValetGapTickets">
+                  <thead>
+                    <tr>
+                      <th>Gap Type</th>
+                      <th>Property</th>
+                      <th>Ticket</th>
+                      <th>PASS Date</th>
+                      <th>Odoo Date</th>
+                      <th>PASS SAR</th>
+                      <th>Odoo SAR</th>
+                      <th>Invoice</th>
+                      <th>Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
       </div>
     </section>
 
@@ -253,7 +333,7 @@
       <div class="section-header">
         <div>
           <h2>Compare Current vs Past Tickets by Location</h2>
-          <p class="section-desc" id="locationCompDesc">Live Odoo ERP (SkiData + PaidPass) comparison of target day mall-wise sales vs. past 3 same-weekdays (Week 1, Week 2, Week 3). Deviations &gt; 5% are flagged in red.</p>
+          <p class="section-desc" id="locationCompDesc">Live Odoo ERP (SkiData + PaidPass + Valet) comparison of target day mall-wise sales vs. past 3 same-weekdays (Week 1, Week 2, Week 3). Deviations &gt; 5% are flagged in red.</p>
         </div>
         <div id="locationCompBadge">
           <span class="badge badge-loading">Loading...</span>
@@ -321,6 +401,7 @@
             <option value="skidata_vs_fabric">SkiData vs. Microsoft Fabric</option>
             <option value="fabric_vs_odoo">Microsoft Fabric vs. Live Odoo</option>
             <option value="paidpass_vs_odoo">PaidPass vs. Live Odoo ERP</option>
+            <option value="valet_gap">Valet Gap Recon (PASS vs. Odoo)</option>
           </select>
         </div>
 

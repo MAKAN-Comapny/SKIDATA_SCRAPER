@@ -16,7 +16,7 @@ on:
           - historical
           - scrape-only
       recon_mode:
-        description: "Reconciliation comparison mode: 'all', 'skidata_vs_odoo', 'skidata_vs_fabric', 'fabric_vs_odoo', 'paidpass_vs_odoo'"
+        description: "Reconciliation comparison mode: 'all', 'skidata_vs_odoo', 'skidata_vs_fabric', 'fabric_vs_odoo', 'paidpass_vs_odoo', 'valet_gap'"
         required: false
         default: "all"
       month:

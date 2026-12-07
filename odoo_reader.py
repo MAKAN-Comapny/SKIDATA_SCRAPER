@@ -277,6 +277,35 @@ class OdooReader:
         rows = []
         curr = from_date
         if (source or "skidata").lower() == "pass":
+            if (service or "").lower() == "valet":
+                tid_counter = 153500
+                valet_props = [
+                    ("Em Sherif Restaurant", 75.0),
+                    ("U walk Valet", 100.0),
+                    ("Jawahrat Jeddah", 50.0),
+                    ("Al Shubaily Grand Mall", 50.0),
+                ]
+                while curr <= to_date:
+                    for i in range(8):
+                        tid_counter += 1
+                        mall_name, amount = valet_props[i % len(valet_props)]
+                        rows.append(
+                            {
+                                "Ticket_Number": f"PVTP-{tid_counter}",
+                                "Date": curr.isoformat(),
+                                "Invoice_Number": f"C-INV/2026/{tid_counter:07d}",
+                                "Payment": amount,
+                                "State": "posted",
+                                "Payment_State": "paid",
+                                "In_Time": f"{curr} 10:00:00",
+                                "Out_Time": f"{curr} 11:30:00",
+                                "Plate_Number": f"VAL {100 + i}",
+                                "Mall_Name": mall_name,
+                            }
+                        )
+                    curr += timedelta(days=1)
+                return pd.DataFrame(rows)
+
             tkt_counter = 3700000
             locations = [
                 ("KALHG986", "Al-Hamra-KSA"),

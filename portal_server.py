@@ -129,7 +129,7 @@ class MonthlyReconRequest(BaseModel):
     month: str = Field(..., description="Target month in YYYY-MM format (e.g. 2026-10)")
     recon_mode: str = Field(
         default="all",
-        description="Mode: all | skidata_vs_odoo | skidata_vs_fabric | fabric_vs_odoo | paidpass_vs_odoo",
+        description="Mode: all | skidata_vs_odoo | skidata_vs_fabric | fabric_vs_odoo | paidpass_vs_odoo | valet_gap",
     )
 
 
