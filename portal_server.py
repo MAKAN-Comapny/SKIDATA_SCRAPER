@@ -16,8 +16,9 @@ import json
 import logging
 import os
 import time
-from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -124,6 +125,20 @@ engine = ThreeWayReconEngine()
 _daily_cache: Dict[str, Any] = {}
 _cache_expiry: Optional[datetime] = None
 
+# 24h TTL LRU cache for location comparison lookups (3w / 4w / 8w)
+AST_TZ = timezone(timedelta(hours=3))
+LOCATION_COMP_CACHE_MAX = 32
+_location_comp_cache: "OrderedDict[Tuple[str, str], Tuple[datetime, Dict[str, Any]]]" = OrderedDict()
+
+
+def _prune_location_comp_cache(now: Optional[datetime] = None) -> None:
+    cur = now or datetime.now(AST_TZ)
+    expired = [k for k, (exp, _) in _location_comp_cache.items() if cur >= exp]
+    for k in expired:
+        _location_comp_cache.pop(k, None)
+    while len(_location_comp_cache) > LOCATION_COMP_CACHE_MAX:
+        _location_comp_cache.popitem(last=False)
+
 
 class MonthlyReconRequest(BaseModel):
     month: str = Field(..., description="Target month in YYYY-MM format (e.g. 2026-10)")
@@ -220,6 +235,69 @@ def get_daily_recon(
         if _daily_cache:
             return _daily_cache
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/location-comparison")
+def get_location_comparison(
+    target_date: Optional[str] = Query(default=None, description="Target date YYYY-MM-DD (default: latest completed AST day)"),
+    mode: str = Query(default="3w", description="Comparison mode: 3w | 4w | 8w"),
+    refresh: bool = Query(default=False),
+    _user: Dict[str, Any] = Depends(_require_portal_auth),
+) -> Dict[str, Any]:
+    """
+    Returns Odoo location comparison (SkiData + PaidPass + Valet) for 3w (default),
+    4w (-28d), or 8w (-56d), backed by a 24-hour server cache for closed dates.
+    """
+    mode_norm = (mode or "3w").strip().lower()
+    if mode_norm not in ("3w", "4w", "8w"):
+        raise HTTPException(status_code=400, detail="Invalid mode. Expected 3w, 4w, or 8w.")
+
+    today_ast = datetime.now(AST_TZ).date()
+    if target_date:
+        try:
+            t_date = date.fromisoformat(target_date.strip())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid target_date: {exc}")
+    else:
+        t_date = today_ast - timedelta(days=1)
+
+    t_str = t_date.isoformat()
+    now_ast = datetime.now(AST_TZ)
+    _prune_location_comp_cache(now_ast)
+
+    # 1. Check precomputed modes inside active daily cache
+    if not refresh and _daily_cache:
+        loc = _daily_cache.get("location_comparison") or {}
+        if loc.get("target_date") == t_str:
+            modes = loc.get("modes") or {}
+            if mode_norm in modes:
+                return {**modes[mode_norm], "cached": True}
+            if mode_norm == "3w" and loc.get("rows"):
+                return {**loc, "cached": True}
+
+    # 2. Check 24h LRU cache
+    cache_key = (t_str, mode_norm)
+    if not refresh and cache_key in _location_comp_cache:
+        exp, payload = _location_comp_cache[cache_key]
+        if now_ast < exp:
+            _location_comp_cache.move_to_end(cache_key)
+            return {**payload, "cached": True}
+
+    try:
+        threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
+        payload = engine.compare_current_vs_past_by_location(
+            target_date=t_date,
+            threshold_pct=threshold_pct,
+            compare_mode=mode_norm,
+        )
+        ttl = timedelta(seconds=86400) if t_date < today_ast else timedelta(minutes=30)
+        _location_comp_cache[cache_key] = (now_ast + ttl, payload)
+        _location_comp_cache.move_to_end(cache_key)
+        _prune_location_comp_cache(now_ast)
+        return {**payload, "cached": False}
+    except Exception as exc:
+        logger.error(f"Error computing location comparison ({t_str}, {mode_norm}): {exc}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/monthly-recon")

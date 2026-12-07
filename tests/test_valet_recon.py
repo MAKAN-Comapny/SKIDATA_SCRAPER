@@ -8,7 +8,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 import openpyxl
 import pandas as pd
@@ -196,3 +196,54 @@ class TestValetReaderAndClassifier(unittest.TestCase):
         self.assertFalse(mall_map["Jawahrat Jeddah"]["is_flagged"])
         self.assertTrue(mall_map["Em Sherif Restaurant"]["is_flagged"])
         self.assertEqual(mall_map["Em Sherif Restaurant"]["revenue_deviation_pct"], 100.0)
+
+    def test_location_comparison_4w_and_8w_modes(self):
+        from unittest.mock import patch
+
+        t_date = date(2026, 12, 5)
+        d_4w = (t_date - timedelta(days=28)).isoformat()
+        d_8w = (t_date - timedelta(days=56)).isoformat()
+
+        def _fake_fetch_hist(from_d, to_d, source="skidata", service=None):
+            d_str = from_d.isoformat()
+            if source == "skidata":
+                if d_str == t_date.isoformat():
+                    return pd.DataFrame([
+                        {"Ticket_Number": f"3307202010502400{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "01 - The View Mall Riyadh"}
+                        for i in range(6)
+                    ])
+                if d_str == d_4w:
+                    return pd.DataFrame([
+                        {"Ticket_Number": f"3307202010502400{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "01 - The View Mall Riyadh"}
+                        for i in range(4)
+                    ])
+                if d_str == d_8w:
+                    return pd.DataFrame([
+                        {"Ticket_Number": f"3307202010502400{i}", "Date": d_str, "Payment": 10.0, "Mall_Name": "01 - The View Mall Riyadh"}
+                        for i in range(6)
+                    ])
+            return pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+
+        eng = ThreeWayReconEngine(mock_mode=True)
+        with patch.object(eng.odoo, "fetch_invoices_for_date_range", side_effect=_fake_fetch_hist):
+            comp = eng.compare_current_vs_past_by_location(
+                target_date=t_date,
+                threshold_pct=5.0,
+                include_historical_modes=True,
+            )
+
+        self.assertIn("modes", comp)
+        self.assertEqual(set(comp["modes"].keys()), {"3w", "4w", "8w"})
+        m4 = comp["modes"]["4w"]
+        m8 = comp["modes"]["8w"]
+        self.assertEqual(m4["past_dates"]["compare"], d_4w)
+        self.assertEqual(m8["past_dates"]["compare"], d_8w)
+
+        m4_map = {r["mall_name"]: r for r in m4["rows"]}
+        m8_map = {r["mall_name"]: r for r in m8["rows"]}
+        self.assertEqual(m4_map["01 - The View Mall Riyadh"]["compare_tickets"], 4)
+        self.assertEqual(m4_map["01 - The View Mall Riyadh"]["revenue_deviation_pct"], 50.0)
+        self.assertTrue(m4_map["01 - The View Mall Riyadh"]["is_flagged"])
+        self.assertEqual(m8_map["01 - The View Mall Riyadh"]["compare_tickets"], 6)
+        self.assertEqual(m8_map["01 - The View Mall Riyadh"]["revenue_deviation_pct"], 0.0)
+        self.assertFalse(m8_map["01 - The View Mall Riyadh"]["is_flagged"])

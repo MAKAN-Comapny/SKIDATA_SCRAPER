@@ -335,8 +335,15 @@
           <h2>Compare Current vs Past Tickets by Location</h2>
           <p class="section-desc" id="locationCompDesc">Live Odoo ERP (SkiData + PaidPass + Valet) comparison of target day mall-wise sales vs. past 3 same-weekdays (Week 1, Week 2, Week 3). Deviations &gt; 5% are flagged in red.</p>
         </div>
-        <div id="locationCompBadge">
-          <span class="badge badge-loading">Loading...</span>
+        <div class="loc-header-actions">
+          <div class="mode-pills" id="locModePills" role="group" aria-label="Comparison window">
+            <button type="button" class="mode-pill active" data-mode="3w" onclick="setLocationCompMode('3w')">Last 3 wks</button>
+            <button type="button" class="mode-pill" data-mode="4w" onclick="setLocationCompMode('4w')">4 wks back (-28d)</button>
+            <button type="button" class="mode-pill" data-mode="8w" onclick="setLocationCompMode('8w')">8 wks back (-56d)</button>
+          </div>
+          <div id="locationCompBadge">
+            <span class="badge badge-loading">Loading...</span>
+          </div>
         </div>
       </div>
 
@@ -349,7 +356,7 @@
               <th id="thLocWeek1">Past Week 1</th>
               <th id="thLocWeek2">Past Week 2</th>
               <th id="thLocWeek3">Past Week 3</th>
-              <th>3-Week Avg</th>
+              <th id="thLocAvgOrDiff">3-Week Avg</th>
               <th>Deviation %</th>
               <th>Performance (&gt;5% Flag)</th>
             </tr>

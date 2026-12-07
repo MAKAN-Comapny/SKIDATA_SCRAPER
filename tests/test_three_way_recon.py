@@ -463,6 +463,24 @@ class TestPortalApiEndpoints(unittest.TestCase):
         self.assertEqual(data["mode"], "daily_15days")
         self.assertIn("comparisons", data)
         self.assertIn("location_comparison", data)
+        self.assertIn("modes", data["location_comparison"])
+
+    def test_location_comparison_endpoint_and_cache(self):
+        self._login()
+        res_4w = self.client.get("/api/location-comparison?target_date=2026-12-05&mode=4w")
+        self.assertEqual(res_4w.status_code, 200)
+        d1 = res_4w.json()
+        self.assertEqual(d1["compare_mode"], "4w")
+        self.assertEqual(d1["past_dates"]["compare"], "2026-11-07")
+
+        # Second call should hit server cache
+        res_4w_cached = self.client.get("/api/location-comparison?target_date=2026-12-05&mode=4w")
+        self.assertEqual(res_4w_cached.status_code, 200)
+        self.assertTrue(res_4w_cached.json()["cached"])
+
+        res_8w = self.client.get("/api/location-comparison?target_date=2026-12-05&mode=8w")
+        self.assertEqual(res_8w.status_code, 200)
+        self.assertEqual(res_8w.json()["past_dates"]["compare"], "2026-10-10")
 
     def test_monthly_recon_endpoint(self):
         self._login()

@@ -360,13 +360,14 @@ class ThreeWayReconEngine:
         res_paidpass_odoo = self._run_paidpass_vs_odoo(start_d, end_d, df_pass_odoo=df_pass_odoo)
         valet_gap = self._run_valet_gap_recon(start_d, end_d)
 
-        # 4b. Compare Current vs Past 3 Weeks Tickets & Revenue by Location (SkiData + PaidPass from Live Odoo ERP)
+        # 4b. Compare Current vs Past Tickets & Revenue by Location (SkiData + PaidPass + Valet from Live Odoo ERP)
         threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
         location_comparison = self.compare_current_vs_past_by_location(
             target_date=end_d,
             threshold_pct=threshold_pct,
             df_odoo_cache=df_odoo,
             df_pass_odoo_cache=df_pass_odoo,
+            include_historical_modes=True,
         )
 
         # 5. Build Master Audit Excel Workbook
@@ -482,21 +483,41 @@ class ThreeWayReconEngine:
         df_valet_odoo_cache: Optional[pd.DataFrame] = None,
         include_paidpass: bool = True,
         include_valet: bool = True,
+        compare_mode: str = "3w",
+        include_historical_modes: bool = False,
     ) -> Dict[str, Any]:
         """
         Compares target_date (default: latest completed AST day) mall-wise Odoo tickets &
-        revenue (SkiData + PaidPass + Valet) against the same weekday over the last 3 weeks (T-7, T-14, T-21).
-        Flags any Mall or Total whose deviation exceeds threshold_pct (default: 5%).
+        revenue (SkiData + PaidPass + Valet) against:
+          - compare_mode='3w' (default): average of T-7, T-14, T-21
+          - compare_mode='4w': same weekday 4 weeks back (T-28)
+          - compare_mode='8w': same weekday 8 weeks back (T-56)
+        When include_historical_modes=True, precomputes '3w', '4w', and '8w' under result['modes'].
         """
+        mode_norm = (compare_mode or "3w").strip().lower()
+        if mode_norm not in ("3w", "4w", "8w"):
+            mode_norm = "3w"
+
         t_date = target_date or (datetime.now(AST_TIMEZONE).date() - timedelta(days=1))
         w1_date = t_date - timedelta(days=7)
         w2_date = t_date - timedelta(days=14)
         w3_date = t_date - timedelta(days=21)
-        eval_dates = [t_date, w1_date, w2_date, w3_date]
+        m4_date = t_date - timedelta(days=28)
+        m8_date = t_date - timedelta(days=56)
+
+        if include_historical_modes:
+            eval_dates = [t_date, w1_date, w2_date, w3_date, m4_date, m8_date]
+        elif mode_norm == "4w":
+            eval_dates = [t_date, m4_date]
+        elif mode_norm == "8w":
+            eval_dates = [t_date, m8_date]
+        else:
+            eval_dates = [t_date, w1_date, w2_date, w3_date]
 
         logger.info(
-            f"Running Location Comparison (Odoo SkiData + PaidPass + Valet): {t_date} ({t_date.strftime('%a')}) "
-            f"vs Past 3 Weeks [{w1_date}, {w2_date}, {w3_date}] (threshold=±{threshold_pct}%)"
+            f"Running Location Comparison (Odoo SkiData + PaidPass + Valet, mode={mode_norm}, "
+            f"all_modes={include_historical_modes}): {t_date} ({t_date.strftime('%a')}) "
+            f"vs {[d.isoformat() for d in eval_dates[1:]]} (threshold=±{threshold_pct}%)"
         )
 
         skidata_frames = self._collect_odoo_frames_for_dates(
@@ -566,10 +587,10 @@ class ThreeWayReconEngine:
                 for _, r in grouped.iterrows()
             }
 
-        agg_t = _agg_by_mall(frames_by_date.get(t_date.isoformat()))
-        agg_w1 = _agg_by_mall(frames_by_date.get(w1_date.isoformat()))
-        agg_w2 = _agg_by_mall(frames_by_date.get(w2_date.isoformat()))
-        agg_w3 = _agg_by_mall(frames_by_date.get(w3_date.isoformat()))
+        agg_by_date: Dict[str, Dict[str, Tuple[int, float]]] = {
+            d.isoformat(): _agg_by_mall(frames_by_date.get(d.isoformat()))
+            for d in eval_dates
+        }
 
         canonical_malls = sorted(set(FACILITY_CODE_TO_MALL.values()))
         if supports_pass:
@@ -579,128 +600,161 @@ class ThreeWayReconEngine:
                 m for m in VALET_SITE_ID_TO_PROPERTY.values() if not is_excluded_valet_property(m)
             }
             canonical_malls += sorted(valet_malls - set(canonical_malls))
-        extra_malls = sorted(
-            (set(agg_t) | set(agg_w1) | set(agg_w2) | set(agg_w3)) - set(canonical_malls)
-        )
+        seen_malls: set = set()
+        for agg_map in agg_by_date.values():
+            seen_malls.update(agg_map.keys())
+        extra_malls = sorted(seen_malls - set(canonical_malls))
         all_malls = canonical_malls + [m for m in extra_malls if m and m != "All Malls"]
 
-        def _build_row(
-            mall_name: str,
-            cur_t: int,
-            cur_r: float,
-            w1_t: int,
-            w1_r: float,
-            w2_t: int,
-            w2_r: float,
-            w3_t: int,
-            w3_r: float,
-            is_total: bool = False,
-        ) -> Dict[str, Any]:
-            avg_t = round((w1_t + w2_t + w3_t) / 3.0, 1)
-            avg_r = round((w1_r + w2_r + w3_r) / 3.0, 2)
-
-            diff_t = round(cur_t - avg_t, 1)
-            diff_r = round(cur_r - avg_r, 2)
-
-            if avg_t > 0:
-                t_dev_pct = round(((cur_t - avg_t) / avg_t) * 100.0, 2)
-            elif cur_t > 0:
-                t_dev_pct = 100.0
+        def _compute_mode_payload(mode_key: str) -> Dict[str, Any]:
+            if mode_key == "4w":
+                cmp_dates = [m4_date]
+                mode_label = "4 wks back (-28d)"
+            elif mode_key == "8w":
+                cmp_dates = [m8_date]
+                mode_label = "8 wks back (-56d)"
             else:
-                t_dev_pct = 0.0
+                cmp_dates = [w1_date, w2_date, w3_date]
+                mode_label = "Last 3 wks (-7d/-14d/-21d)"
 
-            if avg_r > 0:
-                r_dev_pct = round(((cur_r - avg_r) / avg_r) * 100.0, 2)
-            elif cur_r > 0:
-                r_dev_pct = 100.0
-            else:
-                r_dev_pct = 0.0
+            agg_t = agg_by_date.get(t_date.isoformat(), {})
+            cmp_aggs = [agg_by_date.get(cd.isoformat(), {}) for cd in cmp_dates]
 
-            # Primary performance metric: Revenue & Ticket deviation exceeding ±threshold_pct
-            rev_breach = abs(r_dev_pct) > threshold_pct
-            tkt_breach = abs(t_dev_pct) > threshold_pct
-            is_flagged = rev_breach or tkt_breach
+            def _build_row(
+                mall_name: str,
+                cur_t: int,
+                cur_r: float,
+                past_pairs: List[Tuple[int, float]],
+                is_total: bool = False,
+            ) -> Dict[str, Any]:
+                n_past = max(len(past_pairs), 1)
+                avg_t = round(sum(p[0] for p in past_pairs) / float(n_past), 1)
+                avg_r = round(sum(p[1] for p in past_pairs) / float(n_past), 2)
 
-            primary_dev = r_dev_pct if abs(r_dev_pct) >= abs(t_dev_pct) else t_dev_pct
-            if is_flagged:
-                direction = "DROP" if primary_dev < 0 else "SURGE"
-                perf_status = f"FLAGGED {direction} ({primary_dev:+.1f}%)"
-            else:
-                perf_status = f"NORMAL ({primary_dev:+.1f}%)"
+                diff_t = round(cur_t - avg_t, 1)
+                diff_r = round(cur_r - avg_r, 2)
+
+                if avg_t > 0:
+                    t_dev_pct = round(((cur_t - avg_t) / avg_t) * 100.0, 2)
+                elif cur_t > 0:
+                    t_dev_pct = 100.0
+                else:
+                    t_dev_pct = 0.0
+
+                if avg_r > 0:
+                    r_dev_pct = round(((cur_r - avg_r) / avg_r) * 100.0, 2)
+                elif cur_r > 0:
+                    r_dev_pct = 100.0
+                else:
+                    r_dev_pct = 0.0
+
+                rev_breach = abs(r_dev_pct) > threshold_pct
+                tkt_breach = abs(t_dev_pct) > threshold_pct
+                is_flagged = rev_breach or tkt_breach
+
+                primary_dev = r_dev_pct if abs(r_dev_pct) >= abs(t_dev_pct) else t_dev_pct
+                if is_flagged:
+                    direction = "DROP" if primary_dev < 0 else "SURGE"
+                    perf_status = f"FLAGGED {direction} ({primary_dev:+.1f}%)"
+                else:
+                    perf_status = f"NORMAL ({primary_dev:+.1f}%)"
+
+                row_dict: Dict[str, Any] = {
+                    "mall_name": mall_name,
+                    "is_total": is_total,
+                    "current_tickets": int(cur_t),
+                    "current_revenue": round(float(cur_r), 2),
+                    "diff_tickets": diff_t,
+                    "diff_revenue": diff_r,
+                    "ticket_deviation_pct": t_dev_pct,
+                    "revenue_deviation_pct": r_dev_pct,
+                    "is_flagged": is_flagged,
+                    "performance_status": perf_status,
+                }
+                if mode_key == "3w":
+                    w1_t, w1_r = past_pairs[0]
+                    w2_t, w2_r = past_pairs[1]
+                    w3_t, w3_r = past_pairs[2]
+                    row_dict.update({
+                        "week1_tickets": int(w1_t),
+                        "week1_revenue": round(float(w1_r), 2),
+                        "week2_tickets": int(w2_t),
+                        "week2_revenue": round(float(w2_r), 2),
+                        "week3_tickets": int(w3_t),
+                        "week3_revenue": round(float(w3_r), 2),
+                        "avg_3w_tickets": avg_t,
+                        "avg_3w_revenue": avg_r,
+                    })
+                else:
+                    cmp_t, cmp_r = past_pairs[0]
+                    row_dict.update({
+                        "compare_date": cmp_dates[0].isoformat(),
+                        "compare_tickets": int(cmp_t),
+                        "compare_revenue": round(float(cmp_r), 2),
+                    })
+                return row_dict
+
+            rows: List[Dict[str, Any]] = []
+            tot_cur_t = 0
+            tot_cur_r = 0.0
+            tot_past_t = [0] * len(cmp_dates)
+            tot_past_r = [0.0] * len(cmp_dates)
+
+            for mall in all_malls:
+                ct, cr = agg_t.get(mall, (0, 0.0))
+                past_pairs = [agg.get(mall, (0, 0.0)) for agg in cmp_aggs]
+                rows.append(_build_row(mall, ct, cr, past_pairs, is_total=False))
+                tot_cur_t += ct
+                tot_cur_r += cr
+                for idx, (pt, pr) in enumerate(past_pairs):
+                    tot_past_t[idx] += pt
+                    tot_past_r[idx] += pr
+
+            total_row = _build_row(
+                "Total (All Malls)",
+                tot_cur_t,
+                tot_cur_r,
+                list(zip(tot_past_t, tot_past_r)),
+                is_total=True,
+            )
+            rows.append(total_row)
+
+            flagged_malls = [r["mall_name"] for r in rows if not r["is_total"] and r["is_flagged"]]
+            has_alert = any(r["is_flagged"] for r in rows)
+
+            past_dates_dict = (
+                {
+                    "week_1": w1_date.isoformat(),
+                    "week_2": w2_date.isoformat(),
+                    "week_3": w3_date.isoformat(),
+                }
+                if mode_key == "3w"
+                else {"compare": cmp_dates[0].isoformat()}
+            )
 
             return {
-                "mall_name": mall_name,
-                "is_total": is_total,
-                "current_tickets": int(cur_t),
-                "current_revenue": round(float(cur_r), 2),
-                "week1_tickets": int(w1_t),
-                "week1_revenue": round(float(w1_r), 2),
-                "week2_tickets": int(w2_t),
-                "week2_revenue": round(float(w2_r), 2),
-                "week3_tickets": int(w3_t),
-                "week3_revenue": round(float(w3_r), 2),
-                "avg_3w_tickets": avg_t,
-                "avg_3w_revenue": avg_r,
-                "diff_tickets": diff_t,
-                "diff_revenue": diff_r,
-                "ticket_deviation_pct": t_dev_pct,
-                "revenue_deviation_pct": r_dev_pct,
-                "is_flagged": is_flagged,
-                "performance_status": perf_status,
+                "title": "Compare Current vs Past Tickets by Location",
+                "compare_mode": mode_key,
+                "compare_label": mode_label,
+                "target_date": t_date.isoformat(),
+                "target_weekday": t_date.strftime("%A"),
+                "past_dates": past_dates_dict,
+                "threshold_pct": threshold_pct,
+                "flagged_count": len(flagged_malls),
+                "flagged_malls": flagged_malls,
+                "total_flagged": total_row["is_flagged"],
+                "has_alert": has_alert,
+                "rows": rows,
             }
 
-        rows: List[Dict[str, Any]] = []
-        tot_cur_t = tot_w1_t = tot_w2_t = tot_w3_t = 0
-        tot_cur_r = tot_w1_r = tot_w2_r = tot_w3_r = 0.0
-
-        for mall in all_malls:
-            ct, cr = agg_t.get(mall, (0, 0.0))
-            w1t, w1r = agg_w1.get(mall, (0, 0.0))
-            w2t, w2r = agg_w2.get(mall, (0, 0.0))
-            w3t, w3r = agg_w3.get(mall, (0, 0.0))
-            rows.append(_build_row(mall, ct, cr, w1t, w1r, w2t, w2r, w3t, w3r, is_total=False))
-            tot_cur_t += ct
-            tot_cur_r += cr
-            tot_w1_t += w1t
-            tot_w1_r += w1r
-            tot_w2_t += w2t
-            tot_w2_r += w2r
-            tot_w3_t += w3t
-            tot_w3_r += w3r
-
-        total_row = _build_row(
-            "Total (All Malls)",
-            tot_cur_t,
-            tot_cur_r,
-            tot_w1_t,
-            tot_w1_r,
-            tot_w2_t,
-            tot_w2_r,
-            tot_w3_t,
-            tot_w3_r,
-            is_total=True,
-        )
-        rows.append(total_row)
-
-        flagged_malls = [r["mall_name"] for r in rows if not r["is_total"] and r["is_flagged"]]
-        has_alert = any(r["is_flagged"] for r in rows)
-
-        return {
-            "title": "Compare Current vs Past Tickets by Location",
-            "target_date": t_date.isoformat(),
-            "target_weekday": t_date.strftime("%A"),
-            "past_dates": {
-                "week_1": w1_date.isoformat(),
-                "week_2": w2_date.isoformat(),
-                "week_3": w3_date.isoformat(),
-            },
-            "threshold_pct": threshold_pct,
-            "flagged_count": len(flagged_malls),
-            "flagged_malls": flagged_malls,
-            "total_flagged": total_row["is_flagged"],
-            "has_alert": has_alert,
-            "rows": rows,
-        }
+        primary = _compute_mode_payload(mode_norm)
+        if include_historical_modes:
+            primary["modes"] = {
+                "3w": _compute_mode_payload("3w"),
+                "4w": _compute_mode_payload("4w"),
+                "8w": _compute_mode_payload("8w"),
+            }
+        return primary
 
     def run_monthly_recon(
         self,

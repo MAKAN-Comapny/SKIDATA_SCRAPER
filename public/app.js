@@ -8,6 +8,8 @@
 // State
 let dailyData = null;
 let pollInterval = null;
+let locCompMode = "3w";
+let locCompCache = {};
 
 // Initialize on DOM load
 document.addEventListener("DOMContentLoaded", () => {
@@ -235,7 +237,16 @@ async function loadDailyRecon(forceRefresh = false) {
 
     // Render PASS Valet Gap Recon + "Compare Current vs Past Tickets by Location"
     renderValetGapSection(data.valet_gap);
-    renderLocationComparison(data.location_comparison);
+    locCompCache = {};
+    if (data.location_comparison) {
+      if (data.location_comparison.modes) {
+        Object.assign(locCompCache, data.location_comparison.modes);
+      }
+      if (!locCompCache["3w"]) {
+        locCompCache["3w"] = data.location_comparison;
+      }
+    }
+    renderLocationComparison(locCompCache[locCompMode] || data.location_comparison);
 
   } catch (err) {
     console.error("Failed to load daily reconciliation:", err);
@@ -390,7 +401,57 @@ function filterValetGapTickets() {
 }
 
 /**
- * Render "Compare Current vs Past Tickets by Location" (3-Week Odoo ERP Comparison)
+ * Switch "Compare Current vs Past Tickets by Location" mode (3w | 4w | 8w) with client & server cache
+ */
+async function setLocationCompMode(mode) {
+  const modeNorm = ["3w", "4w", "8w"].includes(mode) ? mode : "3w";
+  locCompMode = modeNorm;
+
+  document.querySelectorAll("#locModePills .mode-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === modeNorm);
+  });
+
+  if (locCompCache[modeNorm]) {
+    renderLocationComparison(locCompCache[modeNorm]);
+    return;
+  }
+
+  const badgeEl = document.getElementById("locationCompBadge");
+  const baseLoc = (dailyData && dailyData.location_comparison) || {};
+  const targetDate = baseLoc.target_date || "";
+
+  if (badgeEl) {
+    badgeEl.innerHTML = `<span class="badge badge-loading">Fetching ${modeNorm}...</span>`;
+  }
+
+  try {
+    const qs = new URLSearchParams({ mode: modeNorm });
+    if (targetDate) qs.set("target_date", targetDate);
+    const res = await fetch(`/api/location-comparison?${qs.toString()}`, {
+      credentials: "same-origin",
+    });
+    if (res.status === 401 || res.status === 503) {
+      showLoginScreen();
+      return;
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    locCompCache[modeNorm] = data;
+    if (locCompMode === modeNorm) {
+      renderLocationComparison(data);
+    }
+  } catch (err) {
+    console.warn(`Location comparison mode ${modeNorm} unavailable:`, err);
+    if (badgeEl) {
+      badgeEl.innerHTML = `<span class="badge badge-warning">Re-run Daily Recon to cache ${modeNorm}</span>`;
+    }
+  }
+}
+
+/**
+ * Render "Compare Current vs Past Tickets by Location" (3w / 4w / 8w Odoo ERP Comparison)
  */
 function renderLocationComparison(locComp) {
   const badgeEl = document.getElementById("locationCompBadge");
@@ -400,12 +461,29 @@ function renderLocationComparison(locComp) {
   if (!tableEl) return;
   const tbody = tableEl.querySelector("tbody");
 
+  const mode = (locComp && locComp.compare_mode) || locCompMode || "3w";
+  const is3w = mode === "3w";
+
+  document.querySelectorAll("#locModePills .mode-pill").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === mode);
+  });
+
+  const thCur = document.getElementById("thLocCurrent");
+  const thW1 = document.getElementById("thLocWeek1");
+  const thW2 = document.getElementById("thLocWeek2");
+  const thW3 = document.getElementById("thLocWeek3");
+  const thAvgOrDiff = document.getElementById("thLocAvgOrDiff");
+
+  if (thW2) thW2.style.display = is3w ? "" : "none";
+  if (thW3) thW3.style.display = is3w ? "" : "none";
+
   if (!locComp || !Array.isArray(locComp.rows) || locComp.rows.length === 0) {
     if (badgeEl) {
       badgeEl.innerHTML = `<span class="badge badge-warning">Awaiting Recon Run</span>`;
     }
     if (tbody) {
-      tbody.innerHTML = `<tr><td colspan="8" class="text-center" style="padding:20px; color: var(--text-muted);">No location comparison data yet. Run Daily Recon to fetch Odoo 3-week location breakdown.</td></tr>`;
+      const colSpan = is3w ? 8 : 6;
+      tbody.innerHTML = `<tr><td colspan="${colSpan}" class="text-center" style="padding:20px; color: var(--text-muted);">No location comparison data yet. Run Daily Recon to fetch Odoo location breakdown.</td></tr>`;
     }
     return;
   }
@@ -416,17 +494,25 @@ function renderLocationComparison(locComp) {
   const threshold = locComp.threshold_pct ?? 5;
 
   if (descEl) {
-    descEl.textContent = `Live Odoo ERP (SkiData + PaidPass + Valet) comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
+    if (is3w) {
+      descEl.textContent = `Live Odoo ERP (SkiData + PaidPass + Valet) comparison for ${tDate}${tWeekday} vs. past 3 same-weekdays (${past.week_1 || "Wk1"}, ${past.week_2 || "Wk2"}, ${past.week_3 || "Wk3"}). Deviations > ±${threshold}% are flagged in red.`;
+    } else {
+      const cmpLabel = mode === "8w" ? "8 weeks back (-56d)" : "4 weeks back (-28d)";
+      descEl.textContent = `Live Odoo ERP (SkiData + PaidPass + Valet) comparison for ${tDate}${tWeekday} vs. same weekday ${cmpLabel} (${past.compare || ""}). Deviations > ±${threshold}% are flagged in red.`;
+    }
   }
 
-  const thCur = document.getElementById("thLocCurrent");
-  const thW1 = document.getElementById("thLocWeek1");
-  const thW2 = document.getElementById("thLocWeek2");
-  const thW3 = document.getElementById("thLocWeek3");
   if (thCur) thCur.textContent = `Current (${tDate})`;
-  if (thW1 && past.week_1) thW1.textContent = `Past Wk 1 (${past.week_1})`;
-  if (thW2 && past.week_2) thW2.textContent = `Past Wk 2 (${past.week_2})`;
-  if (thW3 && past.week_3) thW3.textContent = `Past Wk 3 (${past.week_3})`;
+  if (is3w) {
+    if (thW1 && past.week_1) thW1.textContent = `Past Wk 1 (${past.week_1})`;
+    if (thW2 && past.week_2) thW2.textContent = `Past Wk 2 (${past.week_2})`;
+    if (thW3 && past.week_3) thW3.textContent = `Past Wk 3 (${past.week_3})`;
+    if (thAvgOrDiff) thAvgOrDiff.textContent = "3-Week Avg";
+  } else {
+    const cmpTag = mode === "8w" ? "8 wks back" : "4 wks back";
+    if (thW1) thW1.textContent = `${cmpTag} (${past.compare || ""})`;
+    if (thAvgOrDiff) thAvgOrDiff.textContent = "Diff (Qty / SAR)";
+  }
 
   if (badgeEl) {
     if (locComp.has_alert) {
@@ -454,13 +540,8 @@ function renderLocationComparison(locComp) {
         const badgeClass = row.is_flagged ? "badge-mismatch" : "badge-match";
         const devColor = row.is_flagged ? "#b91c1c" : "#059669";
 
-        return `
-          <tr class="${classes.join(" ")}">
-            <td><strong>${row.mall_name}</strong></td>
-            <td>
-              <strong>${Number(row.current_tickets || 0).toLocaleString()}</strong>
-              <span class="sub-metric">${fmtSar(row.current_revenue)} SAR</span>
-            </td>
+        const middleCells = is3w
+          ? `
             <td>
               ${Number(row.week1_tickets || 0).toLocaleString()}
               <span class="sub-metric">${fmtSar(row.week1_revenue)} SAR</span>
@@ -477,6 +558,26 @@ function renderLocationComparison(locComp) {
               <strong>${Number(row.avg_3w_tickets || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}</strong>
               <span class="sub-metric">${fmtSar(row.avg_3w_revenue)} SAR</span>
             </td>
+          `
+          : `
+            <td>
+              ${Number(row.compare_tickets || 0).toLocaleString()}
+              <span class="sub-metric">${fmtSar(row.compare_revenue)} SAR</span>
+            </td>
+            <td>
+              <strong>${Number(row.diff_tickets || 0) >= 0 ? "+" : ""}${Number(row.diff_tickets || 0).toLocaleString()}</strong>
+              <span class="sub-metric">${Number(row.diff_revenue || 0) >= 0 ? "+" : ""}${fmtSar(row.diff_revenue)} SAR</span>
+            </td>
+          `;
+
+        return `
+          <tr class="${classes.join(" ")}">
+            <td><strong>${row.mall_name}</strong></td>
+            <td>
+              <strong>${Number(row.current_tickets || 0).toLocaleString()}</strong>
+              <span class="sub-metric">${fmtSar(row.current_revenue)} SAR</span>
+            </td>
+            ${middleCells}
             <td style="font-weight: 700; color: ${devColor};">
               ${Number(row.ticket_deviation_pct || 0) >= 0 ? "+" : ""}${Number(row.ticket_deviation_pct || 0).toFixed(1)}% Qty
               <span class="sub-metric" style="color: ${devColor}; font-weight: 600;">
