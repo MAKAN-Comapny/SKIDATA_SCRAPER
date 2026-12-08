@@ -89,7 +89,11 @@ function getAuthenticatedUser(req) {
 
 function buildSessionCookieHeader(req, token, maxAgeSeconds = 86400) {
   const proto = (req && req.headers && req.headers["x-forwarded-proto"]) || "";
-  const isHttps = proto === "https" || process.env.VERCEL === "1";
+  const isHttps =
+    proto === "https" ||
+    process.env.VERCEL === "1" ||
+    Boolean(process.env.WEBSITE_SITE_NAME) ||
+    Boolean(process.env.AZURE_FUNCTIONS_ENVIRONMENT);
   const parts = [
     `${COOKIE_NAME}=${encodeURIComponent(token)}`,
     "Path=/",
@@ -105,7 +109,7 @@ function requireAuth(req, res) {
   const { configured } = getConfiguredCredentials();
   if (!configured) {
     res.status(503).json({
-      detail: "Portal authentication is not configured. Set PORTAL_USERNAME and PORTAL_PASSWORD in Vercel Environment Variables.",
+      detail: "Portal authentication is not configured. Set PORTAL_USERNAME and PORTAL_PASSWORD in Environment Variables.",
       authenticated: false,
     });
     return null;
