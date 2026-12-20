@@ -156,6 +156,7 @@ class ValetReader:
             or ""
         )
         self.mock_mode = mock_mode or os.getenv("MOCK_VALET", "").lower() in ("true", "1", "yes")
+        self.last_fetch_telemetry: Dict[str, Any] = {}
 
     def is_configured(self) -> bool:
         """Return True if mock mode is enabled or Basic Auth credentials are set."""
@@ -197,11 +198,24 @@ class ValetReader:
             "Valet_Site_ID",
             "Payment_Source",
         ]
+        telemetry: Dict[str, Any] = {
+            "source": "valet",
+            "from_date": from_date.isoformat(),
+            "to_date": to_date.isoformat(),
+            "mock_mode": bool(self.mock_mode),
+            "query_error": None,
+            "raw_count": 0,
+        }
+        self.last_fetch_telemetry = telemetry
+
         if self.mock_mode:
             logger.info("ValetReader running in MOCK MODE - generating synthetic Valet tickets.")
-            return self._generate_mock_tickets(from_date, to_date)
+            df_mock = self._generate_mock_tickets(from_date, to_date)
+            telemetry["raw_count"] = len(df_mock)
+            return df_mock
 
         if not (self.username and self.password):
+            telemetry["query_error"] = "Valet credentials missing"
             logger.warning(
                 "Valet credentials missing (set VALET_USERNAME / PAIDPASS_USERNAME). Returning empty dataset."
             )
@@ -235,19 +249,24 @@ class ValetReader:
             resp.raise_for_status()
             return resp.json()
 
-        first_body = _fetch_page(0)
-        total_list = int(first_body.get("total_list") or 0)
-        all_rows: List[Dict[str, Any]] = list(first_body.get("data") or [])
+        try:
+            first_body = _fetch_page(0)
+            total_list = int(first_body.get("total_list") or 0)
+            all_rows: List[Dict[str, Any]] = list(first_body.get("data") or [])
 
-        if total_list > len(all_rows) and len(all_rows) > 0:
-            offsets = list(range(len(all_rows), total_list, page_size))
-            if offsets:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    for page_body in executor.map(_fetch_page, offsets):
-                        chunk = page_body.get("data") or []
-                        if chunk:
-                            all_rows.extend(chunk)
+            if total_list > len(all_rows) and len(all_rows) > 0:
+                offsets = list(range(len(all_rows), total_list, page_size))
+                if offsets:
+                    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                        for page_body in executor.map(_fetch_page, offsets):
+                            chunk = page_body.get("data") or []
+                            if chunk:
+                                all_rows.extend(chunk)
+        except Exception as exc:
+            telemetry["query_error"] = str(exc)
+            raise
 
+        telemetry["raw_count"] = len(all_rows)
         logger.info(f"Valet API query complete: Retrieved {len(all_rows):,} raw ticket(s).")
         if not all_rows:
             return pd.DataFrame(columns=empty_cols)

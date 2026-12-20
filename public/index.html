@@ -65,6 +65,9 @@
         </div>
       </div>
 
+      <!-- Deterministic Root-Cause Diagnosis Hub -->
+      <div id="dailyDiagnosticsHub" class="diag-hub-card" style="display:none;"></div>
+
       <!-- 3 Accordion Dropdowns -->
       <div class="accordions-container">
 
@@ -85,6 +88,14 @@
           </div>
           <div class="accordion-body" id="bodySkidataOdoo">
             <div class="kpi-grid" id="kpiSkidataOdoo"></div>
+            <div class="sec-diag-strip" id="diagStripSkidataOdoo" style="display:none;"></div>
+            <div class="matrix-toolbar" id="toolbarSkidataOdoo">
+              <div class="mode-pills">
+                <button type="button" class="mode-pill active" id="viewBtnSkidataOdooDate" onclick="setMatrixView('skidataOdoo', 'date')">By Date</button>
+                <button type="button" class="mode-pill" id="viewBtnSkidataOdooMall" onclick="setMatrixView('skidataOdoo', 'mall')">By Mall &times; Date</button>
+              </div>
+              <label class="mismatch-toggle"><input type="checkbox" id="mismatchOnlySkidataOdoo" onchange="renderComparisonMatrix('skidataOdoo')" /> Discrepancies Only</label>
+            </div>
             <div class="table-wrapper">
               <table class="recon-table" id="tableSkidataOdoo">
                 <thead>
@@ -106,7 +117,10 @@
             </div>
             <!-- Missing tickets drilldown -->
             <div class="drilldown-box" id="drilldownSkidataOdoo" style="display:none;">
-              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <div class="drilldown-top">
+                <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+                <select id="reasonFilterSkidataOdoo" class="form-select-sm" onchange="renderComparisonTags('skidataOdoo')"><option value="ALL">All Reasons</option></select>
+              </div>
               <p class="drilldown-desc">The following ticket sequences were detected in one system but missing in the other:</p>
               <div class="tickets-tag-cloud" id="tagsSkidataOdoo"></div>
             </div>
@@ -130,6 +144,14 @@
           </div>
           <div class="accordion-body" id="bodySkidataFabric">
             <div class="kpi-grid" id="kpiSkidataFabric"></div>
+            <div class="sec-diag-strip" id="diagStripSkidataFabric" style="display:none;"></div>
+            <div class="matrix-toolbar" id="toolbarSkidataFabric">
+              <div class="mode-pills">
+                <button type="button" class="mode-pill active" id="viewBtnSkidataFabricDate" onclick="setMatrixView('skidataFabric', 'date')">By Date</button>
+                <button type="button" class="mode-pill" id="viewBtnSkidataFabricMall" onclick="setMatrixView('skidataFabric', 'mall')">By Mall &times; Date</button>
+              </div>
+              <label class="mismatch-toggle"><input type="checkbox" id="mismatchOnlySkidataFabric" onchange="renderComparisonMatrix('skidataFabric')" /> Discrepancies Only</label>
+            </div>
             <div class="table-wrapper">
               <table class="recon-table" id="tableSkidataFabric">
                 <thead>
@@ -150,7 +172,10 @@
               </table>
             </div>
             <div class="drilldown-box" id="drilldownSkidataFabric" style="display:none;">
-              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <div class="drilldown-top">
+                <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+                <select id="reasonFilterSkidataFabric" class="form-select-sm" onchange="renderComparisonTags('skidataFabric')"><option value="ALL">All Reasons</option></select>
+              </div>
               <p class="drilldown-desc">Tickets mismatched between SkiData and Microsoft Fabric:</p>
               <div class="tickets-tag-cloud" id="tagsSkidataFabric"></div>
             </div>
@@ -174,6 +199,14 @@
           </div>
           <div class="accordion-body" id="bodyFabricOdoo">
             <div class="kpi-grid" id="kpiFabricOdoo"></div>
+            <div class="sec-diag-strip" id="diagStripFabricOdoo" style="display:none;"></div>
+            <div class="matrix-toolbar" id="toolbarFabricOdoo">
+              <div class="mode-pills">
+                <button type="button" class="mode-pill active" id="viewBtnFabricOdooDate" onclick="setMatrixView('fabricOdoo', 'date')">By Date</button>
+                <button type="button" class="mode-pill" id="viewBtnFabricOdooMall" onclick="setMatrixView('fabricOdoo', 'mall')">By Mall &times; Date</button>
+              </div>
+              <label class="mismatch-toggle"><input type="checkbox" id="mismatchOnlyFabricOdoo" onchange="renderComparisonMatrix('fabricOdoo')" /> Discrepancies Only</label>
+            </div>
             <div class="table-wrapper">
               <table class="recon-table" id="tableFabricOdoo">
                 <thead>
@@ -194,7 +227,10 @@
               </table>
             </div>
             <div class="drilldown-box" id="drilldownFabricOdoo" style="display:none;">
-              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <div class="drilldown-top">
+                <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+                <select id="reasonFilterFabricOdoo" class="form-select-sm" onchange="renderComparisonTags('fabricOdoo')"><option value="ALL">All Reasons</option></select>
+              </div>
               <p class="drilldown-desc">Tickets mismatched between Microsoft Fabric and Odoo ERP:</p>
               <div class="tickets-tag-cloud" id="tagsFabricOdoo"></div>
             </div>
@@ -218,6 +254,14 @@
           </div>
           <div class="accordion-body" id="bodyPaidpassOdoo">
             <div class="kpi-grid" id="kpiPaidpassOdoo"></div>
+            <div class="sec-diag-strip" id="diagStripPaidpassOdoo" style="display:none;"></div>
+            <div class="matrix-toolbar" id="toolbarPaidpassOdoo">
+              <div class="mode-pills">
+                <button type="button" class="mode-pill active" id="viewBtnPaidpassOdooDate" onclick="setMatrixView('paidpassOdoo', 'date')">By Date</button>
+                <button type="button" class="mode-pill" id="viewBtnPaidpassOdooMall" onclick="setMatrixView('paidpassOdoo', 'mall')">By Mall &times; Date</button>
+              </div>
+              <label class="mismatch-toggle"><input type="checkbox" id="mismatchOnlyPaidpassOdoo" onchange="renderComparisonMatrix('paidpassOdoo')" /> Discrepancies Only</label>
+            </div>
             <div class="table-wrapper">
               <table class="recon-table" id="tablePaidpassOdoo">
                 <thead>
@@ -238,7 +282,10 @@
               </table>
             </div>
             <div class="drilldown-box" id="drilldownPaidpassOdoo" style="display:none;">
-              <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+              <div class="drilldown-top">
+                <h4>⚠️ Discrepancy Ticket Drill-Down</h4>
+                <select id="reasonFilterPaidpassOdoo" class="form-select-sm" onchange="renderComparisonTags('paidpassOdoo')"><option value="ALL">All Reasons</option></select>
+              </div>
               <p class="drilldown-desc">Tickets mismatched between PaidPass API and Odoo ERP:</p>
               <div class="tickets-tag-cloud" id="tagsPaidpassOdoo"></div>
             </div>
@@ -262,6 +309,7 @@
           </div>
           <div class="accordion-body" id="bodyValetGap">
             <div class="kpi-grid" id="kpiValetGap"></div>
+            <div class="sec-diag-strip" id="diagStripValetGap" style="display:none;"></div>
             <div class="table-wrapper">
               <table class="recon-table" id="tableValetGap">
                 <thead>
@@ -431,6 +479,8 @@
             📁 Audit Excel uploaded to SharePoint: <strong>Recon_Output(Daily + Monthly)</strong>
           </div>
         </div>
+
+        <div id="monthlyDiagnosticsHub" class="diag-hub-card" style="display:none; margin-bottom: 18px;"></div>
 
         <div id="monthlyComparisonsWrapper"></div>
       </div>

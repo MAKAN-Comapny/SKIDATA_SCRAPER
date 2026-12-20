@@ -104,6 +104,7 @@ class FabricReader:
         self.password = password or os.getenv("FABRIC_PASSWORD")
         self.mock_mode = mock_mode or os.getenv("FABRIC_MOCK_MODE", "false").lower() in ("true", "1", "yes")
         self._cached_tables: Optional[List[str]] = None
+        self.last_fetch_telemetry: Dict[str, Any] = {}
 
     def _acquire_entra_tokens(self) -> List[tuple[str, bytes]]:
         """
@@ -657,8 +658,24 @@ class FabricReader:
         Extracts ticket-level details from [{schema_name}].[FactParking] for a full date range
         in a single optimized query.
         """
+        telemetry: Dict[str, Any] = {
+            "table": None,
+            "from_date": start_date.isoformat(),
+            "to_date": end_date.isoformat(),
+            "mock_mode": bool(self.mock_mode),
+            "dim_join_used": False,
+            "dim_join_fallback": False,
+            "date_column": None,
+            "query_error": None,
+            "raw_count": 0,
+            "unknown_mall_count": 0,
+        }
+        self.last_fetch_telemetry = telemetry
+
         if self.mock_mode:
-            return self._generate_mock_data("TICKETS")
+            df_mock = self._generate_mock_data("TICKETS")
+            telemetry["raw_count"] = len(df_mock)
+            return df_mock
 
         tables = self.get_schema_tables()
         table_map = {t.lower(): t for t in tables}
@@ -670,11 +687,13 @@ class FabricReader:
                 break
         if not parking_table:
             parking_table = "FactParking"
+        telemetry["table"] = parking_table
 
         cols = self._get_table_columns(parking_table)
 
         ticket_c = _match_column(cols, ["serial number", "serial_number", "ticket_id", "ticket_number", "ticketid", "barcode", "access id", "access_id"]) or "Serial Number"
         date_c = _match_column(cols, ["date", "transaction date/time", "transaction_date_time", "transactiondate", "trandate", "exit date/time", "exit_date_time", "exit date", "datekey", "entry date/time", "entry_date_time", "entry date"]) or "Date"
+        telemetry["date_column"] = date_c
         in_c = _match_column(cols, ["entry date/time", "entry_date_time", "in_time", "entrytime", "entry_time", "intime"]) or ticket_c
         out_c = _match_column(cols, ["exit date/time", "exit_date_time", "out_time", "exittime", "exit_time", "outtime"]) or ticket_c
         rev_c = _match_column(cols, ["payment", "gross_revenue", "grossrevenue", "amount", "revenue", "discount amount"]) or "Payment"
@@ -709,6 +728,7 @@ class FabricReader:
                     if dim_nm:
                         mall_join = f"LEFT JOIN [{self.schema_name}].[{dim_table}] m ON r.[{loc_c}] = m.[{dim_id}]"
                         mall_select = f"COALESCE(CAST(m.[{dim_nm}] AS VARCHAR(100)), CAST(r.[{loc_c}] AS VARCHAR(100)))"
+                        telemetry["dim_join_used"] = True
                     break
 
         sql = f"""
@@ -729,6 +749,7 @@ class FabricReader:
         try:
             df = self.execute_query(sql)
         except Exception as e_detail:
+            telemetry["dim_join_fallback"] = bool(mall_join)
             logger.warning(f"Ticket details range with JOIN failed: {e_detail}. Retrying without JOIN...")
             sql_fallback = f"""
             SELECT 
@@ -748,6 +769,10 @@ class FabricReader:
         from skidata_reader import normalize_mall_name
         if "Mall_Name" in df.columns:
             df["Mall_Name"] = df["Mall_Name"].apply(normalize_mall_name)
+            telemetry["unknown_mall_count"] = int(
+                df["Mall_Name"].apply(lambda m: str(m) in ("Unknown", "") or str(m).strip().isdigit()).sum()
+            )
+        telemetry["raw_count"] = len(df)
         return df
 
     def _generate_mock_data(self, sql: str) -> pd.DataFrame:

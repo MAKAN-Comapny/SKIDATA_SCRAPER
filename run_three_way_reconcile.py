@@ -27,7 +27,7 @@ import os
 import sys
 from datetime import date, datetime
 
-from notifier import dispatch_location_deviation_alert
+from notifier import dispatch_location_deviation_alert, dispatch_three_way_diagnostics_alert
 from three_way_recon_engine import ThreeWayReconEngine
 
 logging.basicConfig(
@@ -130,6 +130,36 @@ def main() -> int:
                 f"Rev Variance: {summary.get('total_revenue_variance')} SAR"
             )
 
+        # Log deterministic root-cause diagnostics summary
+        diag = result.get("diagnostics") or {}
+        if diag:
+            logger.info(
+                f"Root-Cause Diagnostics: Health={diag.get('overall_health')} | "
+                f"Findings={diag.get('findings_count', 0)} "
+                f"(Critical={diag.get('critical_count', 0)}, High={diag.get('high_count', 0)})"
+            )
+            logger.info(f"  Headline: {diag.get('headline', '')}")
+            for df_item in (diag.get("findings") or [])[:5]:
+                logger.info(
+                    f"  - [{df_item.get('severity')}] {df_item.get('rule_code')} "
+                    f"({df_item.get('mall_name')} | {df_item.get('date') or 'window'}): {df_item.get('title')}"
+                )
+            if int(diag.get("critical_count", 0) or 0) > 0 or int(diag.get("high_count", 0) or 0) > 0:
+                os.makedirs(args.output_dir, exist_ok=True)
+                diag_preview_html = os.path.join(
+                    args.output_dir,
+                    f"Three_Way_Diagnostics_Alert_{result.get('end_date', 'latest')}.html",
+                )
+                try:
+                    dispatch_three_way_diagnostics_alert(
+                        result=result,
+                        attachment_path=result.get("report_path"),
+                        dry_run=args.dry_run,
+                        output_html_path=diag_preview_html,
+                    )
+                except Exception as exc_diag_mail:
+                    logger.warning(f"Diagnostics alert email dispatch failed cleanly: {exc_diag_mail}")
+
         # Log & notify on Location vs 3-Week Same-Day Comparison
         loc_comp = result.get("location_comparison") or {}
         if loc_comp.get("rows"):
@@ -155,6 +185,7 @@ def main() -> int:
                         attachment_path=result.get("report_path"),
                         dry_run=args.dry_run,
                         output_html_path=preview_html,
+                        diagnostics=diag,
                     )
                 except Exception as exc_mail:
                     logger.warning(f"Location deviation email dispatch failed cleanly: {exc_mail}")
@@ -181,6 +212,13 @@ def main() -> int:
                 f"  [{comp_key}] Parity: {summary.get('parity_percentage')}% | "
                 f"Ticket Variance: {summary.get('total_ticket_variance')} | "
                 f"Rev Variance: {summary.get('total_revenue_variance')} SAR"
+            )
+
+        diag_m = result.get("diagnostics") or {}
+        if diag_m:
+            logger.info(
+                f"Monthly Diagnostics: Health={diag_m.get('overall_health')} | "
+                f"Findings={diag_m.get('findings_count', 0)} | {diag_m.get('headline', '')}"
             )
 
     # Save JSON summary report for Vercel Portal consumption

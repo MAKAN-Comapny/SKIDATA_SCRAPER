@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import base64
+import html
 import logging
 import os
 import smtplib
@@ -20,7 +21,7 @@ from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email import encoders
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 import requests
 from dotenv import load_dotenv
 
@@ -435,7 +436,83 @@ def dispatch_reconciliation_report(
     return sent
 
 
-def build_location_comparison_html(loc_comp: dict) -> str:
+def _build_root_cause_diagnostics_block(diagnostics: Optional[Dict[str, Any]]) -> str:
+    """Build an inline-CSS Outlook HTML panel summarizing deterministic root-cause findings."""
+    if not diagnostics or not diagnostics.get("findings"):
+        return ""
+
+    overall = str(diagnostics.get("overall_health", "ISSUES_FOUND"))
+    headline = html.escape(str(diagnostics.get("headline", "")))
+    tri = diagnostics.get("triangulation") or {}
+    findings = diagnostics.get("findings", [])[:12]
+
+    rows_html = []
+    for f in findings:
+        sev = str(f.get("severity", "INFO"))
+        if sev == "CRITICAL":
+            sev_bg, sev_fg = "#c62828", "#ffffff"
+        elif sev == "HIGH":
+            sev_bg, sev_fg = "#ef6c00", "#ffffff"
+        else:
+            sev_bg, sev_fg = "#1565c0", "#ffffff"
+
+        rows_html.append(f"""
+        <tr style="border-bottom:1px solid #e5e7eb;">
+            <td style="padding:7px; font-size:11px; vertical-align:top;">
+                <span style="background-color:{sev_bg}; color:{sev_fg}; padding:2px 6px; border-radius:4px; font-weight:bold;">{html.escape(sev)}</span>
+            </td>
+            <td style="padding:7px; font-size:11px; vertical-align:top; font-weight:600;">
+                {html.escape(str(f.get('mall_name', 'Portfolio')))}<br>
+                <span style="color:#666; font-weight:400;">{html.escape(str(f.get('date', '') or 'Window'))}</span>
+            </td>
+            <td style="padding:7px; font-size:11px; vertical-align:top;">
+                <strong>{html.escape(str(f.get('title', '')))}</strong><br>
+                <span style="color:#444;">{html.escape(str(f.get('explanation', '')))}</span><br>
+                <span style="color:#1a237e;">Action: {html.escape(str(f.get('recommended_action', '')))}</span>
+            </td>
+            <td style="padding:7px; font-size:11px; text-align:right; vertical-align:top;">
+                {int(f.get('impact_tickets', 0) or 0):,} tkts<br>
+                <span style="color:#666;">{float(f.get('impact_revenue', 0.0) or 0.0):,.2f} SAR</span>
+            </td>
+        </tr>
+        """)
+
+    tri_html = ""
+    if tri:
+        tri_html = f"""
+        <div style="margin:8px 0; padding:8px 10px; background-color:#f8fafc; border-left:3px solid #1a237e; font-size:11px; color:#333;">
+            <strong>3-Way Triangulation:</strong> {html.escape(str(tri.get('summary', '')))}
+        </div>
+        """
+
+    box_border = "#c62828" if overall == "CRITICAL_ISSUES" else "#ef6c00"
+    box_bg = "#fff8f8" if overall == "CRITICAL_ISSUES" else "#fffbf2"
+    return f"""
+    <div style="margin:16px 0; padding:14px; background-color:{box_bg}; border:1px solid {box_border}; border-radius:6px;">
+        <div style="font-size:14px; font-weight:700; color:{box_border}; margin-bottom:4px;">
+            Automated Root-Cause Diagnosis ({len(diagnostics.get('findings', []))} Finding(s))
+        </div>
+        <div style="font-size:12px; color:#222; margin-bottom:8px;">{headline}</div>
+        {tri_html}
+        <table style="width:100%; border-collapse:collapse; background:#ffffff;">
+            <thead>
+                <tr style="background-color:#1a237e; color:#ffffff; text-align:left; font-size:11px;">
+                    <th style="padding:6px;">Severity</th>
+                    <th style="padding:6px;">Mall / Date</th>
+                    <th style="padding:6px;">Root Cause &amp; Next Action</th>
+                    <th style="padding:6px; text-align:right;">Impact</th>
+                </tr>
+            </thead>
+            <tbody>{''.join(rows_html)}</tbody>
+        </table>
+    </div>
+    """
+
+
+def build_location_comparison_html(
+    loc_comp: dict,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> str:
     """
     Builds an Outlook-friendly HTML report for 'Compare Current vs Past Tickets by Location',
     flagging any Mall or Total with deviation > threshold_pct (default 5%) in RED.
@@ -508,6 +585,8 @@ def build_location_comparison_html(loc_comp: dict) -> str:
         </tr>
         """)
 
+    diag_block = _build_root_cause_diagnostics_block(diagnostics)
+
     return f"""
     <!DOCTYPE html>
     <html>
@@ -521,6 +600,8 @@ def build_location_comparison_html(loc_comp: dict) -> str:
                     vs. Past 3 Same-Weekdays (<strong>{w1_date}</strong>, <strong>{w2_date}</strong>, <strong>{w3_date}</strong>)
                 </p>
             </div>
+
+            {diag_block}
 
             <table style="width:100%; border-collapse:collapse; font-size:12px;">
                 <thead>
@@ -549,11 +630,119 @@ def build_location_comparison_html(loc_comp: dict) -> str:
     """
 
 
+def build_three_way_diagnostics_html(result: Dict[str, Any]) -> str:
+    """Build standalone Outlook HTML report for 3-way reconciliation root-cause discrepancies."""
+    diagnostics = result.get("diagnostics") or {}
+    comparisons = result.get("comparisons") or {}
+    start_d = html.escape(str(result.get("start_date", "")))
+    end_d = html.escape(str(result.get("end_date", "")))
+    crit = int(diagnostics.get("critical_count", 0) or 0)
+    high = int(diagnostics.get("high_count", 0) or 0)
+    header_color = "#c62828" if crit > 0 else ("#ef6c00" if high > 0 else "#2e7d32")
+
+    comp_rows = []
+    for key, c in comparisons.items():
+        s = c.get("summary") or {}
+        comp_rows.append(f"""
+        <tr style="border-bottom:1px solid #e5e7eb;">
+            <td style="padding:7px; font-size:12px; font-weight:600;">{html.escape(str(c.get('name', key)))}</td>
+            <td style="padding:7px; font-size:12px; text-align:right;">{s.get('parity_percentage', 0)}%</td>
+            <td style="padding:7px; font-size:12px; text-align:right;">{int(s.get('total_ticket_variance', 0) or 0):+,}</td>
+            <td style="padding:7px; font-size:12px; text-align:right;">{float(s.get('total_revenue_variance', 0.0) or 0.0):+,.2f} SAR</td>
+            <td style="padding:7px; font-size:12px; text-align:right;">{int(c.get('missing_in_b_count', 0) or 0):,} / {int(c.get('missing_in_a_count', 0) or 0):,}</td>
+        </tr>
+        """)
+
+    diag_block = _build_root_cause_diagnostics_block(diagnostics)
+
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="background-color:#f4f6f8; font-family:Arial,sans-serif; margin:0; padding:20px;">
+        <div style="max-width:980px; margin:0 auto; background:#ffffff; padding:24px; border-radius:8px; border:1px solid #e0e0e0;">
+            <div style="border-bottom:2px solid {header_color}; padding-bottom:12px; margin-bottom:16px;">
+                <h2 style="margin:0; color:{header_color}; font-size:19px;">
+                    3-Way Reconciliation Root-Cause Alert ({crit} Critical, {high} High)
+                </h2>
+                <p style="margin:6px 0 0 0; font-size:13px; color:#444;">
+                    Window: <strong>{start_d}</strong> to <strong>{end_d}</strong> &bull;
+                    Report: <strong>{html.escape(str(result.get('report_file', '')))}</strong>
+                </p>
+            </div>
+            <table style="width:100%; border-collapse:collapse; margin-bottom:16px;">
+                <thead>
+                    <tr style="background-color:#1a237e; color:#ffffff; text-align:left; font-size:12px;">
+                        <th style="padding:8px;">Comparison</th>
+                        <th style="padding:8px; text-align:right;">Parity %</th>
+                        <th style="padding:8px; text-align:right;">Ticket Variance</th>
+                        <th style="padding:8px; text-align:right;">SAR Variance</th>
+                        <th style="padding:8px; text-align:right;">Missing B / A</th>
+                    </tr>
+                </thead>
+                <tbody>{''.join(comp_rows)}</tbody>
+            </table>
+            {diag_block}
+            <div style="margin-top:16px; font-size:11px; color:#777; text-align:center;">
+                Deterministic Root-Cause Rules Engine (SkiData &harr; Odoo &harr; Fabric &harr; PaidPass &harr; Valet)
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+
+
+def dispatch_three_way_diagnostics_alert(
+    result: Dict[str, Any],
+    attachment_path: Optional[str] = None,
+    dry_run: bool = False,
+    output_html_path: Optional[str] = None,
+) -> bool:
+    """Send Outlook alert when deterministic diagnostics uncover CRITICAL or HIGH root-cause findings."""
+    diagnostics = (result or {}).get("diagnostics") or {}
+    crit = int(diagnostics.get("critical_count", 0) or 0)
+    high = int(diagnostics.get("high_count", 0) or 0)
+    if crit == 0 and high == 0:
+        logger.info("No CRITICAL or HIGH root-cause findings detected; skipping diagnostics alert email.")
+        return False
+
+    recipients = get_recipients()
+    end_d = result.get("end_date", "")
+    subject = f"🚨 [3-WAY RECON ROOT CAUSE] {crit} Critical / {high} High Findings ({end_d})"
+    html_content = build_three_way_diagnostics_html(result)
+
+    if output_html_path:
+        with open(output_html_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+        logger.info(f"Three-way diagnostics HTML preview saved: {output_html_path}")
+
+    if dry_run:
+        logger.info("DRY-RUN mode enabled: skipping diagnostics alert email dispatch.")
+        return True
+
+    sent = send_email_via_graph(
+        subject=subject,
+        html_body=html_content,
+        recipients=recipients,
+        attachment_path=attachment_path,
+    )
+    if not sent:
+        logger.info("Attempting fallback diagnostics email via SMTP...")
+        sent = send_email_via_smtp(
+            subject=subject,
+            html_body=html_content,
+            recipients=recipients,
+            attachment_path=attachment_path,
+        )
+    return sent
+
+
 def dispatch_location_deviation_alert(
     loc_comp: dict,
     attachment_path: Optional[str] = None,
     dry_run: bool = False,
     output_html_path: Optional[str] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
     Sends an email alert if any Mall or Total deviates > threshold_pct (default 5%)
@@ -569,7 +758,7 @@ def dispatch_location_deviation_alert(
     threshold = loc_comp.get("threshold_pct", 5.0)
     subject = f"🚨 [ODOO SALES ALERT > {threshold:g}%] Location Deviation on {t_date} ({t_weekday})"
 
-    html_content = build_location_comparison_html(loc_comp)
+    html_content = build_location_comparison_html(loc_comp, diagnostics=diagnostics)
 
     if output_html_path:
         with open(output_html_path, "w", encoding="utf-8") as f:

@@ -32,6 +32,12 @@ from odoo_reader import (
     resolve_mall_from_ticket_sequence,
 )
 from paidpass_reader import PaidPassReader
+from recon_diagnostics import (
+    analyze_pairwise_discrepancies,
+    analyze_valet_gap_root_causes,
+    build_portfolio_diagnostics,
+    triangulate_three_way,
+)
 from sharepoint_recon_io import SharePointReconIO
 from skidata_trans_processor import SkiDataTransactionProcessor
 from valet_reader import (
@@ -96,6 +102,8 @@ class ThreeWayReconEngine:
         df_pass_odoo: Optional[pd.DataFrame] = None,
     ) -> Optional[Dict[str, Any]]:
         """Execute PaidPass API vs. Live Odoo (source=pass, service=paid_parking) comparison."""
+        self._last_paidpass_df = None
+        self._last_pass_odoo_df = None
         if not self.paidpass.is_configured():
             logger.info("PaidPass credentials not configured; skipping paidpass_vs_odoo comparison.")
             return None
@@ -108,6 +116,8 @@ class ThreeWayReconEngine:
                     start_d, end_d, source="pass", service="paid_parking"
                 )
             )
+            self._last_paidpass_df = df_paidpass
+            self._last_pass_odoo_df = df_odoo_pass
             return self._compare_datasets(df_paidpass, df_odoo_pass, "PaidPass", "Odoo")
         except Exception as exc:
             logger.warning(f"PaidPass vs Odoo reconciliation failed cleanly: {exc}", exc_info=True)
@@ -234,6 +244,136 @@ class ThreeWayReconEngine:
             "missing_in_a": missing_in_a_df,
         }
 
+    def _load_revenue_summary_safe(
+        self, start_d: date, end_d: date, source_dir: str = "Cleaned-Exports"
+    ) -> Optional[pd.DataFrame]:
+        """Attempt lightweight cross-check read of Revenue-In-Depth.xlsx if present locally."""
+        if self.mock_mode:
+            return None
+        try:
+            from skidata_reader import SkiDataReader
+
+            reader = SkiDataReader(exports_dir=source_dir, fallback_dir="exports")
+            if reader._find_file("*Revenue-In-Depth.xlsx"):
+                return reader.get_daily_revenue_summary(start_d, end_d)
+            reader_dl = SkiDataReader(exports_dir="downloads", fallback_dir="exports")
+            if reader_dl._find_file("*Revenue-In-Depth.xlsx"):
+                return reader_dl.get_daily_revenue_summary(start_d, end_d)
+        except Exception as exc:
+            logger.debug(f"Optional Revenue-In-Depth cross-check skipped: {exc}")
+        return None
+
+    def _probe_adjacent_boundary_frames(
+        self,
+        start_d: date,
+        end_d: date,
+        comparisons_raw: List[Dict[str, Any]],
+    ) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+        """
+        Lazily fetch start_d-1 and end_d+1 from Odoo and Fabric ONLY when a boundary date
+        has missing tickets in live mode, avoiding overhead on clean runs.
+        """
+        if self.mock_mode:
+            return None, None
+        edge_strs = {start_d.isoformat(), end_d.isoformat()}
+        has_edge_gap = False
+        for res in comparisons_raw:
+            if not res:
+                continue
+            for col_key in ("missing_in_b", "missing_in_a"):
+                df_m = res.get(col_key)
+                if df_m is not None and not df_m.empty and "Date" in df_m.columns:
+                    if df_m["Date"].astype(str).str.slice(0, 10).isin(edge_strs).any():
+                        has_edge_gap = True
+                        break
+            if has_edge_gap:
+                break
+        if not has_edge_gap:
+            return None, None
+
+        border_dates = [start_d - timedelta(days=1), end_d + timedelta(days=1)]
+        odoo_parts: List[pd.DataFrame] = []
+        fabric_parts: List[pd.DataFrame] = []
+        saved_odoo_tel = dict(getattr(self.odoo, "last_fetch_telemetry", {}) or {})
+        saved_fab_tel = dict(getattr(self.fabric, "last_fetch_telemetry", {}) or {})
+        try:
+            for bd in border_dates:
+                try:
+                    df_o = self.odoo.fetch_invoices_for_date_range(bd, bd)
+                    if df_o is not None and not df_o.empty:
+                        odoo_parts.append(df_o)
+                except Exception:
+                    pass
+                try:
+                    df_f = (
+                        self.fabric.get_ticket_details_range(bd, bd)
+                        if hasattr(self.fabric, "get_ticket_details_range")
+                        else self.fabric.get_ticket_details(bd)
+                    )
+                    if df_f is not None and not df_f.empty:
+                        fabric_parts.append(df_f)
+                except Exception:
+                    pass
+        finally:
+            self.odoo.last_fetch_telemetry = saved_odoo_tel
+            self.fabric.last_fetch_telemetry = saved_fab_tel
+
+        df_o_adj = pd.concat(odoo_parts, ignore_index=True) if odoo_parts else None
+        df_f_adj = pd.concat(fabric_parts, ignore_index=True) if fabric_parts else None
+        return df_o_adj, df_f_adj
+
+    @staticmethod
+    def _enrich_comparison_with_diagnostics(
+        res: Dict[str, Any],
+        df_a: pd.DataFrame,
+        df_b: pd.DataFrame,
+        name_a: str,
+        name_b: str,
+        *,
+        scope: str,
+        start_d: date,
+        end_d: date,
+        telemetry_a: Optional[Dict[str, Any]] = None,
+        telemetry_b: Optional[Dict[str, Any]] = None,
+        raw_skidata_df: Optional[pd.DataFrame] = None,
+        revenue_summary_df: Optional[pd.DataFrame] = None,
+        mall_baseline_map: Optional[Dict[str, float]] = None,
+        df_a_adjacent: Optional[pd.DataFrame] = None,
+        df_b_adjacent: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """Run deterministic root-cause diagnostics and attach findings, mall matrix & enriched samples."""
+        missing_b_raw = res["missing_in_b"].head(100).copy()
+        if "Date" in missing_b_raw.columns:
+            missing_b_raw["Date"] = missing_b_raw["Date"].astype(str)
+        missing_a_raw = res["missing_in_a"].head(100).copy()
+        if "Date" in missing_a_raw.columns:
+            missing_a_raw["Date"] = missing_a_raw["Date"].astype(str)
+
+        diag_out = analyze_pairwise_discrepancies(
+            df_a,
+            df_b,
+            name_a,
+            name_b,
+            scope=scope,
+            start_d=start_d,
+            end_d=end_d,
+            telemetry_a=telemetry_a,
+            telemetry_b=telemetry_b,
+            raw_skidata_df=raw_skidata_df,
+            revenue_summary_df=revenue_summary_df,
+            mall_baseline_map=mall_baseline_map,
+            df_a_adjacent=df_a_adjacent,
+            df_b_adjacent=df_b_adjacent,
+            missing_in_b_sample=missing_b_raw.to_dict(orient="records"),
+            missing_in_a_sample=missing_a_raw.to_dict(orient="records"),
+        )
+        res["diagnostics"] = diag_out["diagnostics"]
+        res["mall_matrix_df"] = diag_out["mall_matrix_df"]
+        res["mall_matrix"] = diag_out["mall_matrix"]
+        res["missing_in_b_enriched"] = diag_out["missing_in_b_sample"]
+        res["missing_in_a_enriched"] = diag_out["missing_in_a_sample"]
+        return res
+
     def run_daily_15days_recon(
         self,
         days: int = 15,
@@ -255,9 +395,17 @@ class ThreeWayReconEngine:
         logger.info(f"Starting 15-day rolling reconciliation: {start_d} to {end_d}...")
 
         # 1. Fetch Odoo Invoices
-        df_odoo = self.odoo.fetch_invoices_for_date_range(start_d, end_d)
+        odoo_telemetry: Dict[str, Any] = {}
+        try:
+            df_odoo = self.odoo.fetch_invoices_for_date_range(start_d, end_d)
+            odoo_telemetry = dict(getattr(self.odoo, "last_fetch_telemetry", {}) or {})
+        except Exception as e_odoo:
+            logger.error(f"Odoo fetch failed: {e_odoo}")
+            df_odoo = pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+            odoo_telemetry = {"query_error": str(e_odoo)}
 
         # 2. Fetch Fabric Transactions
+        fabric_telemetry: Dict[str, Any] = {}
         try:
             if hasattr(self.fabric, "get_ticket_details_range"):
                 df_fabric = self.fabric.get_ticket_details_range(start_d, end_d)
@@ -278,10 +426,12 @@ class ThreeWayReconEngine:
                     else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment"])
                 )
 
+            fabric_telemetry = dict(getattr(self.fabric, "last_fetch_telemetry", {}) or {})
             if df_fabric.empty and self.mock_mode:
                 df_fabric = self.fabric._generate_mock_data("TICKETS")
         except Exception as e_fab:
             logger.warning(f"Could not load Fabric details ({e_fab}), using mock fallback.")
+            fabric_telemetry = {"query_error": str(e_fab)}
             df_fabric = self.fabric._generate_mock_data("TICKETS") if self.mock_mode else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment"])
 
         # 3. Load & Process SkiData Transactions (From SharePoint Ski Data 5 / local)
@@ -290,16 +440,25 @@ class ThreeWayReconEngine:
             for d in [source_dir, "exports", "downloads"]:
                 if os.path.isdir(d):
                     for f in os.listdir(d):
-                        if "parking" in f.lower() and f.endswith((".xlsx", ".xlsm")):
+                        f_low = f.lower()
+                        if (
+                            "parking" in f_low
+                            and f_low.endswith((".xlsx", ".xlsm"))
+                            and not any(bad in f_low for bad in ("odoo", "audit", "summary", "reconciliation"))
+                        ):
                             skidata_files.append(os.path.join(d, f))
 
         df_skidata_raw = pd.DataFrame()
+        skidata_telemetry: Dict[str, Any] = {"mock_mode": bool(self.mock_mode)}
+        skidata_adj: Optional[pd.DataFrame] = None
         if skidata_files:
             skidata_files.sort(key=os.path.getmtime, reverse=True)
             try:
                 df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
                     skidata_files[0], date_filter=(start_d, end_d)
                 )
+                skidata_telemetry = dict(df_skidata_raw.attrs.get("skidata_load_telemetry") or {})
+                skidata_adj = df_skidata_raw.attrs.get("skidata_adjacent_df")
             except Exception as e_load:
                 logger.warning(f"Failed loading local SkiData file {skidata_files[0]}: {e_load}")
 
@@ -311,7 +470,8 @@ class ThreeWayReconEngine:
                     f
                     for f in sp_files
                     if "parking" in f.get("name", "").lower()
-                    and f.get("name", "").endswith((".xlsx", ".xlsm"))
+                    and f.get("name", "").lower().endswith((".xlsx", ".xlsm"))
+                    and not any(bad in f.get("name", "").lower() for bad in ("odoo", "audit", "summary", "reconciliation"))
                 ]
                 if sp_excel:
                     sp_excel.sort(
@@ -328,15 +488,22 @@ class ThreeWayReconEngine:
                         df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
                             downloaded, date_filter=(start_d, end_d)
                         )
+                        skidata_telemetry = dict(df_skidata_raw.attrs.get("skidata_load_telemetry") or {})
+                        skidata_adj = df_skidata_raw.attrs.get("skidata_adjacent_df")
             except Exception as e_sp_daily:
                 logger.warning(f"Could not download daily rolling file from SharePoint 'Ski Data 5': {e_sp_daily}")
 
         if df_skidata_raw.empty:
-            # Generate synthetic / match data for offline demo
-            logger.info("Using Odoo/Fabric dataset as base for SkiData offline run...")
-            df_skidata_raw = df_odoo.copy()
-            if "Ticket_Number" in df_skidata_raw.columns:
-                df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
+            if self.mock_mode:
+                # Generate synthetic / match data strictly in mock/offline demo mode
+                logger.info("Mock mode active: Using Odoo dataset as synthetic SkiData base...")
+                df_skidata_raw = df_odoo.copy()
+                if "Ticket_Number" in df_skidata_raw.columns:
+                    df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
+            else:
+                logger.error("No valid SkiData transactions found for window; flagging empty source instead of faking parity.")
+                skidata_telemetry["sharepoint_missing_or_empty"] = True
+                df_skidata_raw = pd.DataFrame(columns=["Serial Number", "Date", "Payment", "Mall_Name"])
 
         # Transform SkiData for Odoo and Fabric comparisons
         df_skidata_odoo = SkiDataTransactionProcessor.transform_for_odoo_comparison(df_skidata_raw)
@@ -356,9 +523,21 @@ class ThreeWayReconEngine:
         res_skidata_odoo = self._compare_datasets(df_skidata_odoo, df_odoo, "SkiData", "Odoo")
         res_skidata_fabric = self._compare_datasets(df_skidata_fabric, df_fabric, "SkiData", "Fabric")
         res_fabric_odoo = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
+
         df_pass_odoo = self._fetch_pass_odoo_safe(start_d, end_d)
+        pass_odoo_telemetry = dict(getattr(self.odoo, "last_fetch_telemetry", {}) or {})
         res_paidpass_odoo = self._run_paidpass_vs_odoo(start_d, end_d, df_pass_odoo=df_pass_odoo)
+        paidpass_telemetry = dict(getattr(self.paidpass, "last_fetch_telemetry", {}) or {})
+        df_paidpass_loaded = (
+            getattr(self, "_last_paidpass_df", None)
+            if res_paidpass_odoo is not None
+            else None
+        )
+        if res_paidpass_odoo is not None and getattr(self, "_last_pass_odoo_df", None) is not None:
+            df_pass_odoo = self._last_pass_odoo_df
+
         valet_gap = self._run_valet_gap_recon(start_d, end_d)
+        valet_telemetry = dict(getattr(self.valet, "last_fetch_telemetry", {}) or {})
 
         # 4b. Compare Current vs Past Tickets & Revenue by Location (SkiData + PaidPass + Valet from Live Odoo ERP)
         threshold_pct = float(os.getenv("ANOMALY_THRESHOLD_PCT", "5.0"))
@@ -368,6 +547,99 @@ class ThreeWayReconEngine:
             df_odoo_cache=df_odoo,
             df_pass_odoo_cache=df_pass_odoo,
             include_historical_modes=True,
+        )
+        mall_baseline_map: Dict[str, float] = {}
+        for lr in (location_comparison or {}).get("rows", []):
+            if not lr.get("is_total") and lr.get("mall_name"):
+                mall_baseline_map[str(lr["mall_name"])] = float(lr.get("avg_3w_tickets") or 0.0)
+
+        # 4c. Deterministic Root-Cause Diagnostics Rules Engine
+        revenue_summary_df = self._load_revenue_summary_safe(start_d, end_d, source_dir=source_dir)
+        df_odoo_adj, df_fabric_adj = self._probe_adjacent_boundary_frames(
+            start_d, end_d, [res_skidata_odoo, res_skidata_fabric, res_fabric_odoo]
+        )
+
+        self._enrich_comparison_with_diagnostics(
+            res_skidata_odoo,
+            df_skidata_odoo,
+            df_odoo,
+            "SkiData",
+            "Odoo",
+            scope="skidata_vs_odoo",
+            start_d=start_d,
+            end_d=end_d,
+            telemetry_a=skidata_telemetry,
+            telemetry_b=odoo_telemetry,
+            raw_skidata_df=df_skidata_raw,
+            mall_baseline_map=mall_baseline_map,
+            df_a_adjacent=skidata_adj,
+            df_b_adjacent=df_odoo_adj,
+        )
+        self._enrich_comparison_with_diagnostics(
+            res_skidata_fabric,
+            df_skidata_fabric,
+            df_fabric,
+            "SkiData",
+            "Fabric",
+            scope="skidata_vs_fabric",
+            start_d=start_d,
+            end_d=end_d,
+            telemetry_a=skidata_telemetry,
+            telemetry_b=fabric_telemetry,
+            raw_skidata_df=df_skidata_raw,
+            revenue_summary_df=revenue_summary_df,
+            mall_baseline_map=mall_baseline_map,
+            df_a_adjacent=skidata_adj,
+            df_b_adjacent=df_fabric_adj,
+        )
+        self._enrich_comparison_with_diagnostics(
+            res_fabric_odoo,
+            df_fabric_odoo,
+            df_odoo,
+            "Fabric",
+            "Odoo",
+            scope="fabric_vs_odoo",
+            start_d=start_d,
+            end_d=end_d,
+            telemetry_a=fabric_telemetry,
+            telemetry_b=odoo_telemetry,
+            raw_skidata_df=df_skidata_raw,
+            mall_baseline_map=mall_baseline_map,
+            df_a_adjacent=df_fabric_adj,
+            df_b_adjacent=df_odoo_adj,
+        )
+        if res_paidpass_odoo is not None:
+            if df_paidpass_loaded is None:
+                df_paidpass_loaded = getattr(self, "_last_paidpass_df", pd.DataFrame())
+            self._enrich_comparison_with_diagnostics(
+                res_paidpass_odoo,
+                df_paidpass_loaded,
+                df_pass_odoo,
+                "PaidPass",
+                "Odoo",
+                scope="paidpass_vs_odoo",
+                start_d=start_d,
+                end_d=end_d,
+                telemetry_a=paidpass_telemetry,
+                telemetry_b=pass_odoo_telemetry,
+                mall_baseline_map=mall_baseline_map,
+            )
+
+        triangulation = triangulate_three_way(df_skidata_odoo, df_odoo, df_fabric_odoo)
+        valet_findings = analyze_valet_gap_root_causes(valet_gap, valet_telemetry)
+
+        comparisons_json = {
+            "skidata_vs_odoo": self._format_result_for_json(res_skidata_odoo),
+            "skidata_vs_fabric": self._format_result_for_json(res_skidata_fabric),
+            "fabric_vs_odoo": self._format_result_for_json(res_fabric_odoo),
+        }
+        if res_paidpass_odoo is not None:
+            comparisons_json["paidpass_vs_odoo"] = self._format_result_for_json(res_paidpass_odoo)
+
+        portfolio_diagnostics = build_portfolio_diagnostics(
+            comparisons_json,
+            triangulation=triangulation,
+            valet_findings=valet_findings,
         )
 
         # 5. Build Master Audit Excel Workbook
@@ -384,6 +656,7 @@ class ThreeWayReconEngine:
             res_paidpass_odoo=res_paidpass_odoo,
             location_comparison=location_comparison,
             valet_gap=valet_gap,
+            portfolio_diagnostics=portfolio_diagnostics,
         )
 
         # 6. Upload to SharePoint folder 'Recon_Output(Daily + Monthly)'
@@ -392,14 +665,6 @@ class ThreeWayReconEngine:
             upload_result = self.sharepoint.upload_recon_output(report_path)
         except Exception as e_up:
             logger.warning(f"SharePoint upload failed or mocked: {e_up}")
-
-        comparisons_json = {
-            "skidata_vs_odoo": self._format_result_for_json(res_skidata_odoo),
-            "skidata_vs_fabric": self._format_result_for_json(res_skidata_fabric),
-            "fabric_vs_odoo": self._format_result_for_json(res_fabric_odoo),
-        }
-        if res_paidpass_odoo is not None:
-            comparisons_json["paidpass_vs_odoo"] = self._format_result_for_json(res_paidpass_odoo)
 
         payload_out: Dict[str, Any] = {
             "mode": "daily_15days",
@@ -411,6 +676,7 @@ class ThreeWayReconEngine:
             "sharepoint_url": upload_result.get("webUrl", ""),
             "comparisons": comparisons_json,
             "location_comparison": location_comparison,
+            "diagnostics": portfolio_diagnostics,
         }
         if valet_gap is not None:
             payload_out["valet_gap"] = valet_gap
@@ -778,39 +1044,66 @@ class ThreeWayReconEngine:
 
         logger.info(f"Starting Monthly Reconciliation for {year_month} ({start_d} to {end_d}) [Mode={recon_mode}]...")
 
-        comparisons = {}
+        comparisons: Dict[str, Dict[str, Any]] = {}
+        df_skidata_raw = pd.DataFrame()
+        df_skidata_odoo = pd.DataFrame()
+        df_skidata_fabric = pd.DataFrame()
+        df_odoo = pd.DataFrame()
+        df_fabric = pd.DataFrame()
+        df_fabric_odoo = pd.DataFrame()
+        skidata_telemetry: Dict[str, Any] = {"mock_mode": bool(self.mock_mode)}
+        skidata_adj: Optional[pd.DataFrame] = None
+        odoo_telemetry: Dict[str, Any] = {}
+        fabric_telemetry: Dict[str, Any] = {}
+
         if recon_mode not in ("paidpass_vs_odoo", "valet_gap"):
+            # 2. Fetch Odoo Invoices for Month (fetch before mock fallback so mock aligns)
+            try:
+                df_odoo = self.odoo.fetch_invoices_for_date_range(start_d, end_d)
+                odoo_telemetry = dict(getattr(self.odoo, "last_fetch_telemetry", {}) or {})
+            except Exception as e_odoo:
+                logger.error(f"Monthly Odoo fetch failed: {e_odoo}")
+                df_odoo = pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+                odoo_telemetry = {"query_error": str(e_odoo)}
+
             # 1. Fetch Monthly SkiData file from SharePoint folder 'Recon_Input'
             if self.mock_mode:
                 logger.info("Mock mode active: Generating synthetic monthly SkiData dataset...")
-                df_skidata_raw = self.odoo._generate_mock_invoices(start_d, end_d)
+                df_skidata_raw = df_odoo.copy() if not df_odoo.empty else self.odoo._generate_mock_invoices(start_d, end_d)
                 df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
             else:
                 monthly_file = self.sharepoint.get_monthly_file_from_recon_input(year_month, dest_dir="downloads")
                 if not monthly_file or not os.path.exists(monthly_file):
                     logger.warning(f"No monthly file found in Recon_Input for {year_month}. Checking local cache...")
-                    # Fallback search local directory
                     candidates = [
                         f for f in os.listdir(".")
-                        if year_month in f and "parking" in f.lower() and f.endswith(".xlsx")
+                        if year_month in f
+                        and "parking" in f.lower()
+                        and f.lower().endswith((".xlsx", ".xlsm"))
+                        and not any(bad in f.lower() for bad in ("odoo", "audit", "summary", "reconciliation"))
                     ]
                     monthly_file = candidates[0] if candidates else None
 
                 if monthly_file and os.path.exists(monthly_file):
-                    df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
-                        monthly_file, date_filter=(start_d, end_d)
+                    try:
+                        df_skidata_raw = SkiDataTransactionProcessor.load_transactions_file(
+                            monthly_file, date_filter=(start_d, end_d)
+                        )
+                        skidata_telemetry = dict(df_skidata_raw.attrs.get("skidata_load_telemetry") or {})
+                        skidata_adj = df_skidata_raw.attrs.get("skidata_adjacent_df")
+                    except Exception as e_sk_m:
+                        logger.warning(f"Failed loading monthly SkiData file {monthly_file}: {e_sk_m}")
+
+                if df_skidata_raw.empty:
+                    logger.error(
+                        f"No monthly SkiData transactions found for {year_month}; flagging empty source instead of faking parity."
                     )
-                else:
-                    logger.info("No input file found; generating fallback monthly dataset...")
-                    df_skidata_raw = self.odoo._generate_mock_invoices(start_d, end_d)
-                    df_skidata_raw["Serial Number"] = df_skidata_raw["Ticket_Number"]
+                    skidata_telemetry["sharepoint_missing_or_empty"] = True
+                    df_skidata_raw = pd.DataFrame(columns=["Serial Number", "Date", "Payment", "Mall_Name"])
 
             # Transform SkiData
             df_skidata_odoo = SkiDataTransactionProcessor.transform_for_odoo_comparison(df_skidata_raw)
             df_skidata_fabric = SkiDataTransactionProcessor.prepare_for_fabric_comparison(df_skidata_raw)
-
-            # 2. Fetch Odoo Invoices for Month
-            df_odoo = self.odoo.fetch_invoices_for_date_range(start_d, end_d)
 
             # 3. Fetch Fabric Data for Month
             try:
@@ -819,9 +1112,11 @@ class ThreeWayReconEngine:
                 else:
                     df_fabric = self.fabric.get_ticket_details(start_d)
 
+                fabric_telemetry = dict(getattr(self.fabric, "last_fetch_telemetry", {}) or {})
                 if df_fabric.empty and self.mock_mode:
                     df_fabric = self.fabric._generate_mock_data("TICKETS")
-            except Exception:
+            except Exception as e_fab_m:
+                fabric_telemetry = {"query_error": str(e_fab_m)}
                 df_fabric = self.fabric._generate_mock_data("TICKETS") if self.mock_mode else pd.DataFrame(columns=["Ticket_Number", "Date", "Payment"])
 
             # Transform Fabric for Odoo comparison (Payment > 0 & deduplicate by Ticket_Number)
@@ -842,14 +1137,114 @@ class ThreeWayReconEngine:
             if recon_mode in ("all", "fabric_vs_odoo"):
                 comparisons["fabric_vs_odoo"] = self._compare_datasets(df_fabric_odoo, df_odoo, "Fabric", "Odoo")
 
+        df_pass_odoo = pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+        df_paidpass_loaded = pd.DataFrame(columns=["Ticket_Number", "Date", "Payment", "Mall_Name"])
+        paidpass_telemetry: Dict[str, Any] = {}
+        pass_odoo_telemetry: Dict[str, Any] = {}
         if recon_mode in ("all", "paidpass_vs_odoo"):
-            res_pp = self._run_paidpass_vs_odoo(start_d, end_d)
+            df_pass_odoo = self._fetch_pass_odoo_safe(start_d, end_d)
+            pass_odoo_telemetry = dict(getattr(self.odoo, "last_fetch_telemetry", {}) or {})
+            res_pp = self._run_paidpass_vs_odoo(start_d, end_d, df_pass_odoo=df_pass_odoo)
+            paidpass_telemetry = dict(getattr(self.paidpass, "last_fetch_telemetry", {}) or {})
             if res_pp is not None:
                 comparisons["paidpass_vs_odoo"] = res_pp
+                if getattr(self, "_last_paidpass_df", None) is not None:
+                    df_paidpass_loaded = self._last_paidpass_df
+                if getattr(self, "_last_pass_odoo_df", None) is not None:
+                    df_pass_odoo = self._last_pass_odoo_df
 
         valet_gap = None
+        valet_telemetry: Dict[str, Any] = {}
         if recon_mode in ("all", "valet_gap"):
             valet_gap = self._run_valet_gap_recon(start_d, end_d)
+            valet_telemetry = dict(getattr(self.valet, "last_fetch_telemetry", {}) or {})
+
+        # 4b. Deterministic Root-Cause Diagnostics Rules Engine
+        revenue_summary_df = (
+            self._load_revenue_summary_safe(start_d, end_d, source_dir="downloads")
+            if recon_mode in ("all", "skidata_vs_fabric")
+            else None
+        )
+        df_odoo_adj, df_fabric_adj = self._probe_adjacent_boundary_frames(
+            start_d, end_d, list(comparisons.values())
+        )
+        if "skidata_vs_odoo" in comparisons:
+            self._enrich_comparison_with_diagnostics(
+                comparisons["skidata_vs_odoo"],
+                df_skidata_odoo,
+                df_odoo,
+                "SkiData",
+                "Odoo",
+                scope="skidata_vs_odoo",
+                start_d=start_d,
+                end_d=end_d,
+                telemetry_a=skidata_telemetry,
+                telemetry_b=odoo_telemetry,
+                raw_skidata_df=df_skidata_raw,
+                df_a_adjacent=skidata_adj,
+                df_b_adjacent=df_odoo_adj,
+            )
+        if "skidata_vs_fabric" in comparisons:
+            self._enrich_comparison_with_diagnostics(
+                comparisons["skidata_vs_fabric"],
+                df_skidata_fabric,
+                df_fabric,
+                "SkiData",
+                "Fabric",
+                scope="skidata_vs_fabric",
+                start_d=start_d,
+                end_d=end_d,
+                telemetry_a=skidata_telemetry,
+                telemetry_b=fabric_telemetry,
+                raw_skidata_df=df_skidata_raw,
+                revenue_summary_df=revenue_summary_df,
+                df_a_adjacent=skidata_adj,
+                df_b_adjacent=df_fabric_adj,
+            )
+        if "fabric_vs_odoo" in comparisons:
+            self._enrich_comparison_with_diagnostics(
+                comparisons["fabric_vs_odoo"],
+                df_fabric_odoo,
+                df_odoo,
+                "Fabric",
+                "Odoo",
+                scope="fabric_vs_odoo",
+                start_d=start_d,
+                end_d=end_d,
+                telemetry_a=fabric_telemetry,
+                telemetry_b=odoo_telemetry,
+                raw_skidata_df=df_skidata_raw,
+                df_a_adjacent=df_fabric_adj,
+                df_b_adjacent=df_odoo_adj,
+            )
+        if "paidpass_vs_odoo" in comparisons:
+            self._enrich_comparison_with_diagnostics(
+                comparisons["paidpass_vs_odoo"],
+                df_paidpass_loaded,
+                df_pass_odoo,
+                "PaidPass",
+                "Odoo",
+                scope="paidpass_vs_odoo",
+                start_d=start_d,
+                end_d=end_d,
+                telemetry_a=paidpass_telemetry,
+                telemetry_b=pass_odoo_telemetry,
+            )
+
+        triangulation = (
+            triangulate_three_way(df_skidata_odoo, df_odoo, df_fabric_odoo)
+            if recon_mode == "all"
+            else None
+        )
+        valet_findings = analyze_valet_gap_root_causes(valet_gap, valet_telemetry)
+        comparisons_json = {
+            k: self._format_result_for_json(v) for k, v in comparisons.items()
+        }
+        portfolio_diagnostics = build_portfolio_diagnostics(
+            comparisons_json,
+            triangulation=triangulation,
+            valet_findings=valet_findings,
+        )
 
         # 5. Build and Upload Monthly Audit Excel
         os.makedirs(output_dir, exist_ok=True)
@@ -864,6 +1259,7 @@ class ThreeWayReconEngine:
             res_fabric_odoo=comparisons.get("fabric_vs_odoo"),
             res_paidpass_odoo=comparisons.get("paidpass_vs_odoo"),
             valet_gap=valet_gap,
+            portfolio_diagnostics=portfolio_diagnostics,
         )
 
         upload_result = {}
@@ -880,9 +1276,8 @@ class ThreeWayReconEngine:
             "execution_time": exec_time.isoformat(),
             "report_file": report_filename,
             "sharepoint_url": upload_result.get("webUrl", ""),
-            "comparisons": {
-                k: self._format_result_for_json(v) for k, v in comparisons.items()
-            },
+            "comparisons": comparisons_json,
+            "diagnostics": portfolio_diagnostics,
         }
         if valet_gap is not None:
             monthly_out["valet_gap"] = valet_gap
@@ -895,23 +1290,32 @@ class ThreeWayReconEngine:
         if "Date" in daily_records.columns:
             daily_records["Date"] = daily_records["Date"].astype(str)
 
-        # Sample top 100 missing tickets for UI performance
-        missing_b = res["missing_in_b"].head(100).copy()
-        if "Date" in missing_b.columns:
-            missing_b["Date"] = missing_b["Date"].astype(str)
+        if "missing_in_b_enriched" in res:
+            missing_b_records = res["missing_in_b_enriched"]
+        else:
+            missing_b = res["missing_in_b"].head(100).copy()
+            if "Date" in missing_b.columns:
+                missing_b["Date"] = missing_b["Date"].astype(str)
+            missing_b_records = missing_b.to_dict(orient="records")
 
-        missing_a = res["missing_in_a"].head(100).copy()
-        if "Date" in missing_a.columns:
-            missing_a["Date"] = missing_a["Date"].astype(str)
+        if "missing_in_a_enriched" in res:
+            missing_a_records = res["missing_in_a_enriched"]
+        else:
+            missing_a = res["missing_in_a"].head(100).copy()
+            if "Date" in missing_a.columns:
+                missing_a["Date"] = missing_a["Date"].astype(str)
+            missing_a_records = missing_a.to_dict(orient="records")
 
         return {
             "name": res["comparison"],
             "summary": res["summary"],
             "daily_matrix": daily_records.to_dict(orient="records"),
-            "missing_in_b_sample": missing_b.to_dict(orient="records"),
-            "missing_in_a_sample": missing_a.to_dict(orient="records"),
+            "missing_in_b_sample": missing_b_records,
+            "missing_in_a_sample": missing_a_records,
             "missing_in_b_count": len(res["missing_in_b"]),
             "missing_in_a_count": len(res["missing_in_a"]),
+            "diagnostics": res.get("diagnostics") or {},
+            "mall_matrix": res.get("mall_matrix") or [],
         }
 
     @staticmethod
@@ -924,8 +1328,9 @@ class ThreeWayReconEngine:
         res_paidpass_odoo: Optional[Dict[str, Any]] = None,
         location_comparison: Optional[Dict[str, Any]] = None,
         valet_gap: Optional[Dict[str, Any]] = None,
+        portfolio_diagnostics: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Builds a formatted multi-tab Excel workbook with executive summary and detail tabs."""
+        """Builds a formatted multi-tab Excel workbook with executive summary, diagnostics, and detail tabs."""
         wb = openpyxl.Workbook()
         ws_exec = wb.active
         ws_exec.title = "Executive Summary"
@@ -973,6 +1378,43 @@ class ThreeWayReconEngine:
             for c in range(1, 8):
                 ws_exec.cell(row=row_idx, column=c).fill = fill
             row_idx += 1
+
+        # Add Root-Cause Diagnostics Summary on Executive Summary
+        if portfolio_diagnostics:
+            row_idx += 1
+            ws_exec.cell(row=row_idx, column=1, value="Root-Cause Diagnostics Hub (Rule-Based)").font = header_font
+            row_idx += 1
+            ws_exec.cell(row=row_idx, column=1, value="Overall Status").font = Font(bold=True)
+            ws_exec.cell(row=row_idx, column=2, value=str(portfolio_diagnostics.get("overall_health", "UNKNOWN")))
+            ws_exec.cell(row=row_idx, column=3, value="Findings").font = Font(bold=True)
+            ws_exec.cell(row=row_idx, column=4, value=int(portfolio_diagnostics.get("findings_count", 0) or 0))
+            ws_exec.cell(row=row_idx, column=5, value="Critical / High").font = Font(bold=True)
+            ws_exec.cell(
+                row=row_idx,
+                column=6,
+                value=f"{portfolio_diagnostics.get('critical_count', 0)} Critical / {portfolio_diagnostics.get('high_count', 0)} High",
+            )
+            diag_fill = (
+                fill_green
+                if portfolio_diagnostics.get("overall_health") == "ALL_CLEAR"
+                else (fill_red if int(portfolio_diagnostics.get("critical_count", 0) or 0) > 0 else fill_amber)
+            )
+            for c in range(1, 8):
+                ws_exec.cell(row=row_idx, column=c).fill = diag_fill
+            row_idx += 1
+            ws_exec.cell(row=row_idx, column=1, value="Headline").font = Font(bold=True)
+            ws_exec.cell(row=row_idx, column=2, value=str(portfolio_diagnostics.get("headline", "")))
+            row_idx += 1
+            tri = portfolio_diagnostics.get("triangulation") or {}
+            if tri:
+                ws_exec.cell(row=row_idx, column=1, value="3-Way Triangulation").font = Font(bold=True)
+                ws_exec.cell(row=row_idx, column=2, value=str(tri.get("summary", "")))
+                row_idx += 1
+
+        for col in ws_exec.columns:
+            max_len = max((len(str(cell.value or "")) for cell in col), default=12)
+            col_letter = get_column_letter(col[0].column)
+            ws_exec.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 55)
 
         # Add detailed tabs for each comparison
         for comp in active_comps:
@@ -1165,6 +1607,127 @@ class ThreeWayReconEngine:
                     max_len = max(len(str(cell.value or "")) for cell in col)
                     col_letter = get_column_letter(col[0].column)
                     ws_vt.column_dimensions[col_letter].width = max(max_len + 3, 14)
+
+        # Add Root-Cause Diagnostics tab (ranked findings across all systems)
+        if portfolio_diagnostics and portfolio_diagnostics.get("findings"):
+            ws_diag = wb.create_sheet(title="Root_Cause_Diagnostics")
+            ws_diag.cell(
+                row=1,
+                column=1,
+                value="Root-Cause Diagnostics Engine Findings (Deterministic Rules)",
+            ).font = header_font
+            ws_diag.cell(
+                row=2,
+                column=1,
+                value=str(portfolio_diagnostics.get("headline", "")),
+            ).font = Font(size=10, italic=True)
+
+            diag_cols = [
+                "Severity",
+                "Scope",
+                "Rule Code",
+                "Category",
+                "Mall Name",
+                "Date(s)",
+                "Impact Tickets",
+                "Impact Revenue (SAR)",
+                "Variance Share %",
+                "Diagnosis Title",
+                "Explanation",
+                "Recommended Action",
+            ]
+            for c_idx, c_name in enumerate(diag_cols, start=1):
+                cell = ws_diag.cell(row=4, column=c_idx, value=c_name)
+                cell.fill = fill_navy
+                cell.font = sub_font
+
+            for r_off, f_item in enumerate(portfolio_diagnostics["findings"], start=5):
+                sev = str(f_item.get("severity", "INFO"))
+                row_vals = [
+                    sev,
+                    f_item.get("scope", ""),
+                    f_item.get("rule_code", ""),
+                    f_item.get("category", ""),
+                    f_item.get("mall_name", "Portfolio"),
+                    f_item.get("date", ""),
+                    int(f_item.get("impact_tickets", 0) or 0),
+                    float(f_item.get("impact_revenue", 0.0) or 0.0),
+                    float(f_item.get("share_of_variance_pct", 0.0) or 0.0),
+                    f_item.get("title", ""),
+                    f_item.get("explanation", ""),
+                    f_item.get("recommended_action", ""),
+                ]
+                s_fill = fill_red if sev == "CRITICAL" else (fill_amber if sev == "HIGH" else fill_green)
+                for c_idx, v in enumerate(row_vals, start=1):
+                    c = ws_diag.cell(row=r_off, column=c_idx, value=v)
+                    c.fill = s_fill
+                    if sev in ("CRITICAL", "HIGH") and c_idx == 1:
+                        c.font = Font(bold=True, color="991B1B" if sev == "CRITICAL" else "92400E")
+
+            for col in ws_diag.columns:
+                max_len = max((len(str(cell.value or "")) for cell in col), default=12)
+                col_letter = get_column_letter(col[0].column)
+                ws_diag.column_dimensions[col_letter].width = min(max(max_len + 3, 14), 55)
+
+        # Add Mall_Parity_Matrix tab combining Date x Mall breakdowns
+        mall_rows_all: List[Dict[str, Any]] = []
+        for comp in active_comps:
+            comp_label = comp.get("comparison", "")
+            df_mm = comp.get("mall_matrix_df")
+            mm_records = df_mm.to_dict(orient="records") if (df_mm is not None and not df_mm.empty) else (comp.get("mall_matrix") or [])
+            for mr in mm_records:
+                mall_rows_all.append({"Comparison": comp_label, **mr})
+
+        if mall_rows_all:
+            ws_mm = wb.create_sheet(title="Mall_Parity_Matrix")
+            ws_mm.cell(
+                row=1,
+                column=1,
+                value="Per-Mall Daily Parity & Variance Matrix",
+            ).font = header_font
+            mm_cols = [
+                "Comparison",
+                "Date",
+                "Mall Name",
+                "Tickets A",
+                "Tickets B",
+                "Diff Tickets",
+                "Revenue A (SAR)",
+                "Revenue B (SAR)",
+                "Diff Revenue (SAR)",
+                "3W Baseline Tickets",
+                "Status",
+                "Primary Reason",
+            ]
+            for c_idx, c_name in enumerate(mm_cols, start=1):
+                cell = ws_mm.cell(row=3, column=c_idx, value=c_name)
+                cell.fill = fill_navy
+                cell.font = sub_font
+
+            for r_off, mr in enumerate(mall_rows_all, start=4):
+                st = str(mr.get("Status", ""))
+                row_vals = [
+                    mr.get("Comparison", ""),
+                    str(mr.get("Date", "")),
+                    mr.get("Mall_Name", ""),
+                    int(mr.get("Tickets_A", 0) or 0),
+                    int(mr.get("Tickets_B", 0) or 0),
+                    int(mr.get("Diff_Tickets", 0) or 0),
+                    float(mr.get("Revenue_A", 0.0) or 0.0),
+                    float(mr.get("Revenue_B", 0.0) or 0.0),
+                    float(mr.get("Diff_Revenue", 0.0) or 0.0),
+                    float(mr.get("Baseline_Tickets", 0.0) or 0.0),
+                    st,
+                    mr.get("Primary_Reason_Label", mr.get("Primary_Reason_Code", "")),
+                ]
+                m_fill = fill_green if st == "MATCH" else (fill_red if "MISSING" in st or "SMALL" in st else fill_amber)
+                for c_idx, v in enumerate(row_vals, start=1):
+                    ws_mm.cell(row=r_off, column=c_idx, value=v).fill = m_fill
+
+            for col in ws_mm.columns:
+                max_len = max((len(str(cell.value or "")) for cell in col), default=12)
+                col_letter = get_column_letter(col[0].column)
+                ws_mm.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 42)
 
         wb.save(file_path)
         logger.info(f"Reconciliation Excel workbook saved: {file_path}")

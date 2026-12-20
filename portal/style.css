@@ -617,3 +617,232 @@ body {
   color: #ffffff;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
 }
+
+/* ==========================================
+   Smart Root-Cause Diagnosis Hub & Controls
+   ========================================== */
+.diag-hub-card {
+  margin-bottom: 18px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+}
+
+.diag-hub-card.health-critical {
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+.diag-hub-card.health-issues {
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+.diag-hub-card.health-clear {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.diag-hub-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diag-hub-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.diag-hub-sub {
+  margin: 4px 0 0 0;
+  font-size: 13px;
+  color: #334155;
+}
+
+.diag-hub-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sev-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.sev-pill.critical { background: #dc2626; color: #ffffff; }
+.sev-pill.high { background: #ea580c; color: #ffffff; }
+.sev-pill.medium { background: #0284c7; color: #ffffff; }
+.sev-pill.info { background: #64748b; color: #ffffff; }
+.sev-pill.clear { background: #059669; color: #ffffff; }
+
+.tri-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.tri-chip {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #1e293b;
+}
+
+.tri-chip.guilty {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.tri-chip.ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.finding-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.finding-card {
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-left: 4px solid #64748b;
+  border-radius: 8px;
+  padding: 11px 13px;
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.finding-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+}
+
+.finding-card.critical { border-left-color: #dc2626; }
+.finding-card.high { border-left-color: #ea580c; }
+.finding-card.medium { border-left-color: #0284c7; }
+
+.finding-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+  font-size: 11px;
+}
+
+.meta-pill {
+  background: #f1f5f9;
+  color: #334155;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-weight: 600;
+}
+
+.finding-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 4px;
+}
+
+.finding-exp {
+  font-size: 12px;
+  color: #475569;
+  line-height: 1.4;
+}
+
+.finding-act {
+  margin-top: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #1e3a8a;
+}
+
+.sec-diag-strip {
+  margin: 0 0 12px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  font-size: 12.5px;
+}
+
+.sec-diag-strip.has-issues {
+  background: #fff7ed;
+  border-color: #fdba74;
+}
+
+.sec-diag-strip.is-clear {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+}
+
+.matrix-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.mismatch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  cursor: pointer;
+}
+
+.drilldown-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.form-select-sm {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  font-size: 12px;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.reason-pill {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 10px;
+  font-weight: 600;
+}

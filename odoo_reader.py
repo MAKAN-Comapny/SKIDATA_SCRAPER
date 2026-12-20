@@ -81,6 +81,7 @@ class OdooReader:
             or DEFAULT_ODOO_FUNCTION_KEY
         )
         self.mock_mode = mock_mode or os.getenv("MOCK_ODOO", "").lower() in ("true", "1", "yes")
+        self.last_fetch_telemetry: Dict[str, object] = {}
 
     def fetch_invoices_for_date_range(
         self,
@@ -100,13 +101,33 @@ class OdooReader:
         source_norm = (source or "skidata").strip().lower()
         service_norm = (service or ("paid_parking" if source_norm == "pass" else "")).strip().lower() or None
 
+        telemetry: Dict[str, object] = {
+            "source": source_norm,
+            "service": service_norm,
+            "from_date": from_date.isoformat(),
+            "to_date": to_date.isoformat(),
+            "mock_mode": bool(self.mock_mode),
+            "missing_api_key": False,
+            "failed_dates": [],
+            "http_errors": {},
+            "raw_count": 0,
+            "dropped_invalid_sequences": 0,
+            "unposted_count": 0,
+            "unpaid_count": 0,
+            "unknown_mall_count": 0,
+        }
+        self.last_fetch_telemetry = telemetry
+
         if self.mock_mode:
             logger.info(
                 f"OdooReader running in MOCK MODE (source={source_norm}, service={service_norm}) - generating synthetic data."
             )
-            return self._generate_mock_invoices(from_date, to_date, source=source_norm, service=service_norm)
+            df_mock = self._generate_mock_invoices(from_date, to_date, source=source_norm, service=service_norm)
+            telemetry["raw_count"] = len(df_mock)
+            return df_mock
 
         if not self.api_key:
+            telemetry["missing_api_key"] = True
             logger.error(
                 "Odoo Azure Function key missing! Add ODOO_FUNCTION_KEY (or ODOO_API_KEY_HEADER) in GitHub Secrets / .env."
             )
@@ -165,11 +186,17 @@ class OdooReader:
                             )
 
                 if resp is None:
+                    if date_str not in telemetry["failed_dates"]:  # type: ignore[operator]
+                        telemetry["failed_dates"].append(date_str)  # type: ignore[attr-defined]
+                    telemetry["http_errors"][date_str] = str(last_exc or "Connection failure")  # type: ignore[index]
                     if last_exc:
                         logger.error(f"Aborting Odoo fetch for {date_str} due to connection failure: {last_exc}")
                     break
 
                 if resp.status_code != 200:
+                    if date_str not in telemetry["failed_dates"]:  # type: ignore[operator]
+                        telemetry["failed_dates"].append(date_str)  # type: ignore[attr-defined]
+                    telemetry["http_errors"][date_str] = f"HTTP {resp.status_code}: {str(resp.text)[:200]}"  # type: ignore[index]
                     logger.error(
                         f"Odoo API request failed for {date_str} (HTTP {resp.status_code}): {resp.text}"
                     )
@@ -186,6 +213,7 @@ class OdooReader:
             all_invoices.extend(day_items)
             curr_date += timedelta(days=1)
 
+        telemetry["raw_count"] = len(all_invoices)
         logger.info(f"Odoo API query complete: Retrieved {len(all_invoices):,} total invoice(s).")
 
         if not all_invoices:
@@ -231,10 +259,19 @@ class OdooReader:
             valid_place = ~raw_place.isin(["", "False", "false", "None", "nan"])
             df_clean["Mall_Name"] = raw_place.where(valid_place, fallback_mall)
 
-        # Filter out empty, 'False', or 'None' ticket sequences
-        df_clean = df_clean[
-            ~df_clean["Ticket_Number"].isin(["", "False", "None", "nan", "0"])
-        ].reset_index(drop=True)
+        # Track and filter out empty, 'False', or 'None' ticket sequences
+        invalid_mask = df_clean["Ticket_Number"].isin(["", "False", "None", "nan", "0"])
+        telemetry["dropped_invalid_sequences"] = int(invalid_mask.sum())
+        df_clean = df_clean[~invalid_mask].reset_index(drop=True)
+
+        if not df_clean.empty:
+            st_norm = df_clean["State"].astype(str).str.strip().str.lower()
+            ps_norm = df_clean["Payment_State"].astype(str).str.strip().str.lower()
+            telemetry["unposted_count"] = int((st_norm != "posted").sum())
+            telemetry["unpaid_count"] = int((~ps_norm.isin(["paid", "in_payment"])).sum())
+            telemetry["unknown_mall_count"] = int(
+                df_clean["Mall_Name"].isin(["Unknown Mall", "Unknown", ""]).sum()
+            )
         return df_clean
 
     def get_daily_revenue_summary(

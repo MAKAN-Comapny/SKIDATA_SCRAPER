@@ -10,6 +10,133 @@ let dailyData = null;
 let pollInterval = null;
 let locCompMode = "3w";
 let locCompCache = {};
+let compCache = {};
+let compViewMode = {
+  skidataOdoo: "date",
+  skidataFabric: "date",
+  fabricOdoo: "date",
+  paidpassOdoo: "date",
+};
+const SCOPE_TO_KEY = {
+  skidata_vs_odoo: "skidataOdoo",
+  skidata_vs_fabric: "skidataFabric",
+  fabric_vs_odoo: "fabricOdoo",
+  paidpass_vs_odoo: "paidpassOdoo",
+  valet_gap: "valetGap",
+};
+
+function escHtml(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function focusScopeAccordion(scope) {
+  const key = SCOPE_TO_KEY[scope];
+  if (!key) return;
+  const cap = key.charAt(0).toUpperCase() + key.slice(1);
+  const acc = document.getElementById("accordion" + cap);
+  if (!acc) return;
+  if (!acc.classList.contains("open")) {
+    acc.classList.add("open");
+  }
+  acc.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function renderDiagnosticsHub(containerId, portfolioDiag, showAll = false) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!portfolioDiag) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+
+  el.style.display = "block";
+  const health = portfolioDiag.overall_health || "ALL_CLEAR";
+  const crit = Number(portfolioDiag.critical_count || 0);
+  const high = Number(portfolioDiag.high_count || 0);
+  const findings = Array.isArray(portfolioDiag.findings) ? portfolioDiag.findings : [];
+  const totalCount = Number(portfolioDiag.findings_count ?? findings.length);
+
+  el.classList.remove("health-critical", "health-issues", "health-clear");
+  el.classList.add(
+    health === "CRITICAL_ISSUES"
+      ? "health-critical"
+      : health === "ISSUES_FOUND"
+      ? "health-issues"
+      : "health-clear"
+  );
+
+  const badges = [];
+  if (crit > 0) badges.push(`<span class="sev-pill critical">${crit} Critical</span>`);
+  if (high > 0) badges.push(`<span class="sev-pill high">${high} High</span>`);
+  if (findings.length === 0) badges.push(`<span class="sev-pill clear">All Systems Clear</span>`);
+  else badges.push(`<span class="sev-pill info">${totalCount} Total Findings</span>`);
+
+  let triHtml = "";
+  const tri = portfolioDiag.triangulation;
+  if (tri) {
+    const gO = Number(tri.guilty_odoo_count || 0);
+    const gF = Number(tri.guilty_fabric_count || 0);
+    const gS = Number(tri.guilty_skidata_count || 0);
+    const m3 = Number(tri.matched_all_three_count || 0);
+    triHtml = `
+      <div class="tri-bar">
+        <span class="tri-chip ok">All-3 Matched: ${m3.toLocaleString()}</span>
+        <span class="tri-chip ${gO > 0 ? "guilty" : ""}">Dropped ONLY in Odoo (S&cap;F&minus;O): ${gO.toLocaleString()}</span>
+        <span class="tri-chip ${gF > 0 ? "guilty" : ""}">Dropped ONLY in Fabric (S&cap;O&minus;F): ${gF.toLocaleString()}</span>
+        <span class="tri-chip ${gS > 0 ? "guilty" : ""}">Missing ONLY in SkiData (O&cap;F&minus;S): ${gS.toLocaleString()}</span>
+      </div>
+    `;
+  }
+
+  const visibleFindings = showAll ? findings : findings.slice(0, 4);
+  const cardsHtml = visibleFindings
+    .map((f) => {
+      const sev = String(f.severity || "INFO").toLowerCase();
+      const scopeAttr = f.scope ? `onclick="focusScopeAccordion('${escHtml(f.scope)}')"` : "";
+      const sharePct = f.share_of_variance_pct ? `${f.share_of_variance_pct}% of gap` : "";
+      return `
+        <div class="finding-card ${escHtml(sev)}" ${scopeAttr} title="Click to jump to comparison breakdown">
+          <div class="finding-meta">
+            <span class="sev-pill ${escHtml(sev)}">${escHtml(f.severity || "INFO")}</span>
+            <span class="meta-pill">${escHtml(f.mall_name || "Portfolio")}</span>
+            ${f.date ? `<span class="meta-pill">${escHtml(f.date)}</span>` : ""}
+            ${sharePct ? `<span class="meta-pill">${escHtml(sharePct)}</span>` : ""}
+          </div>
+          <div class="finding-title">${escHtml(f.title || f.rule_code)}</div>
+          <div class="finding-exp">${escHtml(f.explanation || "")}</div>
+          ${f.recommended_action ? `<div class="finding-act">Action: ${escHtml(f.recommended_action)}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+
+  const toggleBtn =
+    findings.length > 4
+      ? `<button type="button" class="mode-pill" style="margin-top:10px; background:#fff; border:1px solid #cbd5e1;" onclick='renderDiagnosticsHub(${JSON.stringify(containerId)}, window.__lastDiagHub[${JSON.stringify(containerId)}], ${!showAll})'>${showAll ? "Show Top 4 Findings" : `Show All ${findings.length} Findings`}</button>`
+      : "";
+
+  window.__lastDiagHub = window.__lastDiagHub || {};
+  window.__lastDiagHub[containerId] = portfolioDiag;
+
+  el.innerHTML = `
+    <div class="diag-hub-header">
+      <div>
+        <h3 class="diag-hub-title">🔎 Root-Cause Diagnosis Hub (Rule-Based Engine)</h3>
+        <p class="diag-hub-sub">${escHtml(portfolioDiag.headline || "")}</p>
+      </div>
+      <div class="diag-hub-badges">${badges.join("")}</div>
+    </div>
+    ${triHtml}
+    ${visibleFindings.length > 0 ? `<div class="finding-list">${cardsHtml}</div>` : ""}
+    ${toggleBtn}
+  `;
+}
 
 // Initialize on DOM load
 document.addEventListener("DOMContentLoaded", () => {
@@ -188,6 +315,9 @@ async function loadDailyRecon(forceRefresh = false) {
       syncTimeEl.textContent = data.message;
     }
 
+    // Render Top Root-Cause Diagnosis Hub
+    renderDiagnosticsHub("dailyDiagnosticsHub", data.diagnostics || null);
+
     // Render each comparison
     if (data.comparisons && Object.keys(data.comparisons).length > 0) {
       if (data.comparisons.skidata_vs_odoo) {
@@ -236,7 +366,7 @@ async function loadDailyRecon(forceRefresh = false) {
     }
 
     // Render PASS Valet Gap Recon + "Compare Current vs Past Tickets by Location"
-    renderValetGapSection(data.valet_gap);
+    renderValetGapSection(data.valet_gap, data.diagnostics);
     locCompCache = {};
     if (data.location_comparison) {
       if (data.location_comparison.modes) {
@@ -261,22 +391,46 @@ async function loadDailyRecon(forceRefresh = false) {
         metricsEl.innerHTML = `<span class="badge badge-warning">Awaiting Sync</span>`;
       }
     });
-    renderValetGapSection(null);
+    renderDiagnosticsHub("dailyDiagnosticsHub", null);
+    renderValetGapSection(null, null);
     renderLocationComparison(null);
   }
 }
 
 let cachedValetGapTickets = [];
 
-function renderValetGapSection(valetGap) {
+function renderValetGapSection(valetGap, portfolioDiag = null) {
   const metricsEl = document.getElementById("metricsValetGap");
   const kpiEl = document.getElementById("kpiValetGap");
+  const diagStripEl = document.getElementById("diagStripValetGap");
   const tableEl = document.getElementById("tableValetGap");
   const drilldownEl = document.getElementById("drilldownValetGap");
   const propFilter = document.getElementById("valetPropFilter");
 
   if (!tableEl) return;
   const tbody = tableEl.querySelector("tbody");
+
+  if (diagStripEl) {
+    const valetFindings = ((portfolioDiag && portfolioDiag.findings) || []).filter(
+      (f) => f.scope === "valet_gap"
+    );
+    if (valetFindings.length > 0) {
+      diagStripEl.style.display = "block";
+      diagStripEl.className = "sec-diag-strip has-issues";
+      diagStripEl.innerHTML =
+        `<strong>Root Causes (${valetFindings.length}):</strong> ` +
+        valetFindings
+          .slice(0, 3)
+          .map((f) => `<span class="meta-pill">${escHtml(f.mall_name)}: ${escHtml(f.title)}</span>`)
+          .join(" ");
+    } else if (valetGap && Array.isArray(valetGap.by_property)) {
+      diagStripEl.style.display = "block";
+      diagStripEl.className = "sec-diag-strip is-clear";
+      diagStripEl.innerHTML = "✅ No Valet root-cause anomalies detected.";
+    } else {
+      diagStripEl.style.display = "none";
+    }
+  }
 
   if (!valetGap || !Array.isArray(valetGap.by_property) || valetGap.by_property.length === 0) {
     if (metricsEl) {
@@ -592,16 +746,200 @@ function renderLocationComparison(locComp) {
   }
 }
 
+function setMatrixView(key, mode) {
+  compViewMode[key] = mode === "mall" ? "mall" : "date";
+  const capKey = key.charAt(0).toUpperCase() + key.slice(1);
+  const btnDate = document.getElementById("viewBtn" + capKey + "Date");
+  const btnMall = document.getElementById("viewBtn" + capKey + "Mall");
+  if (btnDate) btnDate.classList.toggle("active", compViewMode[key] === "date");
+  if (btnMall) btnMall.classList.toggle("active", compViewMode[key] === "mall");
+  renderComparisonMatrix(key);
+}
+
+function renderComparisonMatrix(key) {
+  const entry = compCache[key];
+  if (!entry) return;
+  const { compData, nameA, nameB } = entry;
+  const capKey = key.charAt(0).toUpperCase() + key.slice(1);
+  const tableEl = document.getElementById("table" + capKey);
+  if (!tableEl) return;
+
+  const thead = tableEl.querySelector("thead");
+  const tbody = tableEl.querySelector("tbody");
+  const mismatchOnlyEl = document.getElementById("mismatchOnly" + capKey);
+  const mismatchOnly = Boolean(mismatchOnlyEl && mismatchOnlyEl.checked);
+  const mode = compViewMode[key] || "date";
+
+  if (mode === "mall") {
+    const labelB = nameB === "Odoo" ? "Odoo Invoices" : `${nameB} Tickets`;
+    if (thead) {
+      thead.innerHTML = `
+        <tr>
+          <th>Date</th>
+          <th>Mall Name</th>
+          <th>${escHtml(nameA)} Tkts</th>
+          <th>${escHtml(labelB)}</th>
+          <th>Diff (Tkts)</th>
+          <th>${escHtml(nameA)} SAR</th>
+          <th>${escHtml(nameB)} SAR</th>
+          <th>Diff (SAR)</th>
+          <th>Root Cause / Status</th>
+        </tr>
+      `;
+    }
+    let rows = Array.isArray(compData.mall_matrix) ? compData.mall_matrix : [];
+    if (mismatchOnly) {
+      rows = rows.filter((r) => r.Status !== "MATCH");
+    }
+    if (tbody) {
+      if (rows.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="text-center">${mismatchOnly ? "Zero mall discrepancies found." : "No per-mall breakdown available for this comparison."}</td></tr>`;
+      } else {
+        tbody.innerHTML = rows
+          .map((row) => {
+            const st = String(row.Status || "");
+            const statusClass =
+              st === "MATCH"
+                ? "badge-match"
+                : st.startsWith("MISSING") || st === "SMALL_VOLUME"
+                ? "badge-mismatch"
+                : "badge-warning";
+            const diffClass = row.Diff_Tickets === 0 ? "" : "font-weight: 700; color: #dc2626;";
+            const reasonText = row.Primary_Reason_Label || st;
+            return `
+              <tr>
+                <td><strong>${escHtml(row.Date)}</strong></td>
+                <td>${escHtml(row.Mall_Name)}</td>
+                <td>${Number(row.Tickets_A || 0).toLocaleString()}</td>
+                <td>${Number(row.Tickets_B || 0).toLocaleString()}</td>
+                <td style="${diffClass}">${row.Diff_Tickets > 0 ? "+" : ""}${row.Diff_Tickets}</td>
+                <td>${Number(row.Revenue_A || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td>${Number(row.Revenue_B || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td>${Number(row.Diff_Revenue || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                <td><span class="badge ${statusClass}" title="${escHtml(row.Primary_Reason_Code || st)}">${escHtml(reasonText)}</span></td>
+              </tr>
+            `;
+          })
+          .join("");
+      }
+    }
+    return;
+  }
+
+  // Default "date" view
+  const labelB = nameB === "Odoo" ? "Odoo Invoices" : `${nameB} Tickets`;
+  if (thead) {
+    thead.innerHTML = `
+      <tr>
+        <th>Date</th>
+        <th>${escHtml(nameA)} Tickets</th>
+        <th>${escHtml(labelB)}</th>
+        <th>Diff (Tickets)</th>
+        <th>${escHtml(nameA)} SAR</th>
+        <th>${escHtml(nameB)} SAR</th>
+        <th>Diff (SAR)</th>
+        <th>Status</th>
+      </tr>
+    `;
+  }
+  let rows = Array.isArray(compData.daily_matrix) ? compData.daily_matrix : [];
+  if (mismatchOnly) {
+    rows = rows.filter((r) => r.Status !== "MATCH");
+  }
+  if (tbody) {
+    if (rows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="8" class="text-center">${mismatchOnly ? "All days in sync — zero discrepancies." : "No transactions recorded for this window."}</td></tr>`;
+    } else {
+      tbody.innerHTML = rows
+        .map((row) => {
+          const statusClass =
+            row.Status === "MATCH"
+              ? "badge-match"
+              : row.Status && row.Status.startsWith("MISSING")
+              ? "badge-mismatch"
+              : "badge-warning";
+          const diffClass = row.Diff_Tickets === 0 ? "" : "font-weight: 700; color: #dc2626;";
+          return `
+            <tr>
+              <td><strong>${escHtml(row.Date)}</strong></td>
+              <td>${Number(row.Tickets_A || 0).toLocaleString()}</td>
+              <td>${Number(row.Tickets_B || 0).toLocaleString()}</td>
+              <td style="${diffClass}">${row.Diff_Tickets > 0 ? "+" : ""}${row.Diff_Tickets}</td>
+              <td>${Number(row.Revenue_A || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              <td>${Number(row.Revenue_B || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              <td>${Number(row.Diff_Revenue || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+              <td><span class="badge ${statusClass}">${escHtml(row.Status)}</span></td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+  }
+}
+
+function renderComparisonTags(key) {
+  const entry = compCache[key];
+  if (!entry) return;
+  const { compData, nameA, nameB } = entry;
+  const capKey = key.charAt(0).toUpperCase() + key.slice(1);
+  const drilldownEl = document.getElementById("drilldown" + capKey);
+  const tagsEl = document.getElementById("tags" + capKey);
+  const filterEl = document.getElementById("reasonFilter" + capKey);
+  if (!drilldownEl || !tagsEl) return;
+
+  const filterVal = filterEl ? filterEl.value : "ALL";
+  const missingB = (compData.missing_in_b_sample || []).filter(
+    (t) => filterVal === "ALL" || (t.Reason_Code || "UNCLASSIFIED") === filterVal
+  );
+  const missingA = (compData.missing_in_a_sample || []).filter(
+    (t) => filterVal === "ALL" || (t.Reason_Code || "UNCLASSIFIED") === filterVal
+  );
+  const totalMissing = (compData.missing_in_b_count || 0) + (compData.missing_in_a_count || 0);
+
+  if (totalMissing > 0) {
+    drilldownEl.style.display = "block";
+    const tagsHtml = [];
+
+    const renderTag = (t) => {
+      const tip = `Date: ${t.Date || ""} | Mall: ${t.Mall_Name || "N/A"} | Amount: ${t.Payment || 0} SAR${
+        t.Reason_Detail ? ` | Reason: ${t.Reason_Detail}` : ""
+      }`;
+      const rBadge = t.Reason_Code
+        ? `<span class="reason-pill">${escHtml(t.Reason_Code)}</span>`
+        : "";
+      return `<span class="ticket-tag" title="${escHtml(tip)}">${escHtml(t.Ticket_Number)}${rBadge}</span>`;
+    };
+
+    if (compData.missing_in_b_count > 0 && missingB.length > 0) {
+      tagsHtml.push(
+        `<div style="width: 100%; margin-bottom: 6px; font-weight: 600; font-size: 12px; color: #b91c1c;">Missing in ${escHtml(nameB)} (${compData.missing_in_b_count} total${filterVal !== "ALL" ? `, ${missingB.length} shown` : ""}):</div>`
+      );
+      missingB.forEach((t) => tagsHtml.push(renderTag(t)));
+    }
+
+    if (compData.missing_in_a_count > 0 && missingA.length > 0) {
+      tagsHtml.push(
+        `<div style="width: 100%; margin-top: 10px; margin-bottom: 6px; font-weight: 600; font-size: 12px; color: #b45309;">Missing in ${escHtml(nameA)} (${compData.missing_in_a_count} total${filterVal !== "ALL" ? `, ${missingA.length} shown` : ""}):</div>`
+      );
+      missingA.forEach((t) => tagsHtml.push(renderTag(t)));
+    }
+
+    tagsEl.innerHTML = tagsHtml.length > 0 ? tagsHtml.join("") : `<span style="color:var(--text-muted); font-size:12px;">No sampled tickets match this reason filter.</span>`;
+  } else {
+    drilldownEl.style.display = "none";
+  }
+}
+
 /**
- * Render KPI chips, metrics badge, matrix table, and ticket tags for a section
+ * Render KPI chips, inline diagnosis strip, matrix table, and reason-categorized ticket tags
  */
 function renderComparisonSection(key, compData, nameA, nameB) {
+  compCache[key] = { compData, nameA, nameB };
   const capKey = key.charAt(0).toUpperCase() + key.slice(1);
   const metricsEl = document.getElementById("metrics" + capKey);
   const kpiEl = document.getElementById("kpi" + capKey);
-  const tableEl = document.getElementById("table" + capKey);
-  const drilldownEl = document.getElementById("drilldown" + capKey);
-  const tagsEl = document.getElementById("tags" + capKey);
+  const diagStripEl = document.getElementById("diagStrip" + capKey);
+  const filterEl = document.getElementById("reasonFilter" + capKey);
 
   const summary = compData.summary || {};
   const isParity = summary.parity_percentage >= 99.0 && summary.total_ticket_variance === 0;
@@ -637,69 +975,42 @@ function renderComparisonSection(key, compData, nameA, nameB) {
     `;
   }
 
-  // 3. Daily Matrix Table
-  if (tableEl && compData.daily_matrix) {
-    const tbody = tableEl.querySelector("tbody");
-    if (tbody) {
-      if (compData.daily_matrix.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="text-center">No transactions recorded for this window.</td></tr>`;
-      } else {
-        tbody.innerHTML = compData.daily_matrix
-          .map((row) => {
-            const statusClass =
-              row.Status === "MATCH"
-                ? "badge-match"
-                : row.Status && row.Status.startsWith("MISSING")
-                ? "badge-mismatch"
-                : "badge-warning";
-            const diffClass = row.Diff_Tickets === 0 ? "" : "font-weight: 700; color: #dc2626;";
-            return `
-              <tr>
-                <td><strong>${row.Date}</strong></td>
-                <td>${Number(row.Tickets_A || 0).toLocaleString()}</td>
-                <td>${Number(row.Tickets_B || 0).toLocaleString()}</td>
-                <td style="${diffClass}">${row.Diff_Tickets > 0 ? "+" : ""}${row.Diff_Tickets}</td>
-                <td>${Number(row.Revenue_A || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                <td>${Number(row.Revenue_B || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                <td>${Number(row.Diff_Revenue || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                <td><span class="badge ${statusClass}">${row.Status}</span></td>
-              </tr>
-            `;
-          })
-          .join("");
-      }
-    }
-  }
-
-  // 4. Missing Tickets Drilldown
-  const missingB = compData.missing_in_b_sample || [];
-  const missingA = compData.missing_in_a_sample || [];
-  const totalMissing = (compData.missing_in_b_count || 0) + (compData.missing_in_a_count || 0);
-
-  if (drilldownEl && tagsEl) {
-    if (totalMissing > 0) {
-      drilldownEl.style.display = "block";
-      const tagsHtml = [];
-
-      if (compData.missing_in_b_count > 0) {
-        tagsHtml.push(`<div style="width: 100%; margin-bottom: 6px; font-weight: 600; font-size: 12px; color: #b91c1c;">Missing in ${nameB} (${compData.missing_in_b_count} total):</div>`);
-        missingB.forEach((t) => {
-          tagsHtml.push(`<span class="ticket-tag" title="Date: ${t.Date} | Amount: ${t.Payment || 0} SAR">${t.Ticket_Number}</span>`);
-        });
-      }
-
-      if (compData.missing_in_a_count > 0) {
-        tagsHtml.push(`<div style="width: 100%; margin-top: 10px; margin-bottom: 6px; font-weight: 600; font-size: 12px; color: #b45309;">Missing in ${nameA} (${compData.missing_in_a_count} total):</div>`);
-        missingA.forEach((t) => {
-          tagsHtml.push(`<span class="ticket-tag" title="Date: ${t.Date} | Amount: ${t.Payment || 0} SAR">${t.Ticket_Number}</span>`);
-        });
-      }
-
-      tagsEl.innerHTML = tagsHtml.join("");
+  // 2b. Inline Section Diagnosis Strip
+  if (diagStripEl) {
+    const diag = compData.diagnostics;
+    if (diag && Array.isArray(diag.findings) && diag.findings.length > 0) {
+      diagStripEl.style.display = "block";
+      diagStripEl.className = "sec-diag-strip has-issues";
+      const pills = diag.findings
+        .slice(0, 3)
+        .map((f) => `<span class="meta-pill" title="${escHtml(f.explanation || '')}">${escHtml(f.severity)}: ${escHtml(f.title)}</span>`)
+        .join(" ");
+      diagStripEl.innerHTML = `<strong>Primary Diagnosis (${diag.findings_count}):</strong> ${pills}`;
+    } else if (diag) {
+      diagStripEl.style.display = "block";
+      diagStripEl.className = "sec-diag-strip is-clear";
+      diagStripEl.innerHTML = `✅ ${escHtml(diag.headline || "100% Parity — No root-cause anomalies detected.")}`;
     } else {
-      drilldownEl.style.display = "none";
+      diagStripEl.style.display = "none";
     }
   }
+
+  // 3. Matrix Table (By Date / By Mall x Date)
+  renderComparisonMatrix(key);
+
+  // 4. Reason Filter Dropdown & Ticket Drilldown
+  if (filterEl) {
+    const reasons = new Set();
+    (compData.missing_in_b_sample || []).forEach((t) => reasons.add(t.Reason_Code || "UNCLASSIFIED"));
+    (compData.missing_in_a_sample || []).forEach((t) => reasons.add(t.Reason_Code || "UNCLASSIFIED"));
+    filterEl.innerHTML =
+      `<option value="ALL">All Reasons (${reasons.size})</option>` +
+      Array.from(reasons)
+        .sort()
+        .map((r) => `<option value="${escHtml(r)}">${escHtml(r)}</option>`)
+        .join("");
+  }
+  renderComparisonTags(key);
 }
 
 /**
@@ -827,8 +1138,10 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
 
   if (sharepointBadge) {
     const filename = result.report_file || `Monthly_Reconciliation_${month}.xlsx`;
-    sharepointBadge.innerHTML = `📁 Audit Excel uploaded to SharePoint: <strong>Recon_Output(Daily + Monthly)/${filename}</strong>`;
+    sharepointBadge.innerHTML = `📁 Audit Excel uploaded to SharePoint: <strong>Recon_Output(Daily + Monthly)/${escHtml(filename)}</strong>`;
   }
+
+  renderDiagnosticsHub("monthlyDiagnosticsHub", result.diagnostics || null);
 
   if (comparisonsWrapper && result.comparisons) {
     comparisonsWrapper.innerHTML = "";
@@ -843,6 +1156,43 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
       const title = titleMap[compKey] || compData.name;
       const summary = compData.summary || {};
       const isParity = summary.parity_percentage >= 99.0 && summary.total_ticket_variance === 0;
+      const secDiag = compData.diagnostics;
+      const secFindings = (secDiag && Array.isArray(secDiag.findings) ? secDiag.findings : []);
+      const secDiagHtml =
+        secFindings.length > 0
+          ? `<div class="sec-diag-strip has-issues"><strong>Root Causes (${secFindings.length}):</strong> ${secFindings.slice(0, 3).map(f => `<span class="meta-pill">${escHtml(f.severity)}: ${escHtml(f.title)}</span>`).join(" ")}</div>`
+          : secDiag
+          ? `<div class="sec-diag-strip is-clear">✅ ${escHtml(secDiag.headline || "100% Parity")}</div>`
+          : "";
+
+      const mallMismatches = (Array.isArray(compData.mall_matrix) ? compData.mall_matrix : []).filter(
+        (m) => m.Status !== "MATCH"
+      );
+      const mallSummaryHtml =
+        mallMismatches.length > 0
+          ? `
+            <div style="margin: 10px 0;">
+              <strong style="font-size:12px; color:#334155;">Mall-Level Discrepancies (${mallMismatches.length} Mall&times;Date rows):</strong>
+              <div class="table-wrapper" style="margin-top:6px;">
+                <table class="recon-table">
+                  <thead><tr><th>Date</th><th>Mall</th><th>Tickets A</th><th>Tickets B</th><th>Diff</th><th>Primary Root Cause</th></tr></thead>
+                  <tbody>
+                    ${mallMismatches.slice(0, 20).map(m => `
+                      <tr>
+                        <td><strong>${escHtml(m.Date)}</strong></td>
+                        <td>${escHtml(m.Mall_Name)}</td>
+                        <td>${Number(m.Tickets_A || 0).toLocaleString()}</td>
+                        <td>${Number(m.Tickets_B || 0).toLocaleString()}</td>
+                        <td style="font-weight:700; color:#dc2626;">${m.Diff_Tickets > 0 ? "+" : ""}${m.Diff_Tickets}</td>
+                        <td><span class="badge badge-mismatch">${escHtml(m.Primary_Reason_Label || m.Status)}</span></td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          `
+          : "";
 
       const card = document.createElement("div");
       card.className = "accordion-item open";
@@ -853,7 +1203,7 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
           <div class="acc-title-group">
             <span class="acc-icon">📑</span>
             <div>
-              <h3>${title}</h3>
+              <h3>${escHtml(title)}</h3>
               <span class="acc-desc">Monthly transaction parity breakdown</span>
             </div>
           </div>
@@ -883,6 +1233,8 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
             </div>
           </div>
 
+          ${secDiagHtml}
+
           <div class="table-wrapper">
             <table class="recon-table">
               <thead>
@@ -901,7 +1253,7 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
                 ${(compData.daily_matrix || [])
                   .map((row) => `
                     <tr>
-                      <td><strong>${row.Date}</strong></td>
+                      <td><strong>${escHtml(row.Date)}</strong></td>
                       <td>${Number(row.Tickets_A || 0).toLocaleString()}</td>
                       <td>${Number(row.Tickets_B || 0).toLocaleString()}</td>
                       <td style="${row.Diff_Tickets !== 0 ? 'font-weight:700; color:#dc2626;' : ''}">
@@ -910,7 +1262,7 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
                       <td>${Number(row.Revenue_A || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                       <td>${Number(row.Revenue_B || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                       <td>${Number(row.Diff_Revenue || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
-                      <td><span class="badge ${row.Status === 'MATCH' ? 'badge-match' : 'badge-warning'}">${row.Status}</span></td>
+                      <td><span class="badge ${row.Status === 'MATCH' ? 'badge-match' : 'badge-warning'}">${escHtml(row.Status)}</span></td>
                     </tr>
                   `)
                   .join("")}
@@ -918,12 +1270,14 @@ function renderMonthlyResults(result, resultsContainer, bannerTitle, bannerSub, 
             </table>
           </div>
 
+          ${mallSummaryHtml}
+
           ${(compData.missing_in_b_count > 0 || compData.missing_in_a_count > 0) ? `
             <div class="drilldown-box">
               <h4>⚠️ Discrepancy Ticket Drill-Down (${(compData.missing_in_b_count || 0) + (compData.missing_in_a_count || 0)} Total)</h4>
               <div class="tickets-tag-cloud">
-                ${(compData.missing_in_b_sample || []).map(t => `<span class="ticket-tag" title="${t.Date}">${t.Ticket_Number}</span>`).join("")}
-                ${(compData.missing_in_a_sample || []).map(t => `<span class="ticket-tag" style="border-color:#f59e0b;" title="${t.Date}">${t.Ticket_Number}</span>`).join("")}
+                ${(compData.missing_in_b_sample || []).map(t => `<span class="ticket-tag" title="${escHtml(`${t.Date || ''} | ${t.Mall_Name || ''} | ${t.Reason_Detail || ''}`)}">${escHtml(t.Ticket_Number)}${t.Reason_Code ? `<span class="reason-pill">${escHtml(t.Reason_Code)}</span>` : ''}</span>`).join("")}
+                ${(compData.missing_in_a_sample || []).map(t => `<span class="ticket-tag" style="border-color:#f59e0b;" title="${escHtml(`${t.Date || ''} | ${t.Mall_Name || ''} | ${t.Reason_Detail || ''}`)}">${escHtml(t.Ticket_Number)}${t.Reason_Code ? `<span class="reason-pill">${escHtml(t.Reason_Code)}</span>` : ''}</span>`).join("")}
               </div>
             </div>
           ` : ''}

@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
@@ -165,16 +165,42 @@ class SkiDataTransactionProcessor:
         # Final safeguard against duplicate column headers in malformed Excel sheets
         df = df.loc[:, ~df.columns.duplicated(keep="first")].copy()
 
-        # 3. Clean Serial Number
+        # 3. Clean Serial Number & capture format telemetry
+        sci_pattern = re.compile(r"^[+-]?\d+(\.\d+)?[eE][+-]?\d+$")
+        invalid_tokens = {"", "nan", "none", "false"}
+        load_telemetry: Dict[str, object] = {
+            "file_path": file_path,
+            "file_name": os.path.basename(file_path),
+            "file_size_bytes": int(file_size),
+            "raw_rows_loaded": int(len(df)),
+            "corrupted_sci_serial_count": 0,
+            "invalid_serial_count": 0,
+            "short_numeric_serial_count": 0,
+            "date_min_in_file": None,
+            "date_max_in_file": None,
+            "dates_in_file_count": 0,
+            "zero_payment_rows": 0,
+            "negative_payment_rows": 0,
+            "unmapped_car_parks": {},
+        }
+
         if "Serial Number" in df.columns:
-            df["Serial Number"] = (
-                df["Serial Number"]
-                .astype(str)
-                .str.replace("=", "", regex=False)
+            raw_serials = df["Serial Number"].fillna("").astype(str).str.strip()
+            load_telemetry["corrupted_sci_serial_count"] = int(
+                raw_serials.apply(lambda s: bool(sci_pattern.match(s))).sum()
+            )
+            cleaned_serials = (
+                raw_serials.str.replace("=", "", regex=False)
                 .str.replace('"', "", regex=False)
                 .str.strip()
             )
-            df = df[df["Serial Number"].str.len() > 0]
+            invalid_mask = cleaned_serials.str.lower().isin(invalid_tokens)
+            load_telemetry["invalid_serial_count"] = int(invalid_mask.sum())
+            load_telemetry["short_numeric_serial_count"] = int(
+                cleaned_serials.apply(lambda s: s.isdigit() and 0 < len(s) < 12).sum()
+            )
+            df["Serial Number"] = cleaned_serials
+            df = df[~invalid_mask].copy()
         else:
             raise ValueError("Required column 'Serial Number' not found in file.")
 
@@ -198,13 +224,73 @@ class SkiDataTransactionProcessor:
         # Drop rows where Date could not be resolved
         df = df[df["Date"].notna()].copy()
 
-        # Apply optional date filter (start_date, end_date)
+        if not df.empty:
+            all_dates = sorted(df["Date"].unique())
+            load_telemetry["date_min_in_file"] = all_dates[0].isoformat()
+            load_telemetry["date_max_in_file"] = all_dates[-1].isoformat()
+            load_telemetry["dates_in_file_count"] = len(all_dates)
+
+        # Apply optional date filter (start_date, end_date), keeping +-1d border slice for edge-bleed diagnostics
+        adjacent_df = pd.DataFrame()
         if date_filter:
             start_d, end_d = date_filter
+            border_dates = {
+                start_d - timedelta(days=1),
+                end_d + timedelta(days=1),
+            }
+            border_raw = df[df["Date"].isin(border_dates)].copy()
+            if not border_raw.empty:
+                cp_col_b = "Car Park" if "Car Park" in border_raw.columns else ("Facility" if "Facility" in border_raw.columns else None)
+                adjacent_df = pd.DataFrame({
+                    "Ticket_Number": border_raw["Serial Number"].astype(str),
+                    "Date": border_raw["Date"].astype(str),
+                    "Payment": pd.to_numeric(border_raw["Payment"], errors="coerce").fillna(0.0).astype(float),
+                    "Mall_Name": border_raw[cp_col_b].map(normalize_mall_name) if cp_col_b else "All Malls",
+                })
             df = df[(df["Date"] >= start_d) & (df["Date"] <= end_d)].copy()
 
+        df.attrs["skidata_adjacent_df"] = adjacent_df
+
+        if not df.empty:
+            load_telemetry["zero_payment_rows"] = int((df["Payment"] == 0).sum())
+            load_telemetry["negative_payment_rows"] = int((df["Payment"] < 0).sum())
+            cp_col = "Car Park" if "Car Park" in df.columns else ("Facility" if "Facility" in df.columns else None)
+            if cp_col:
+                load_telemetry["unmapped_car_parks"] = SkiDataTransactionProcessor._collect_unmapped_car_parks(df[cp_col])
+
+        df.attrs["skidata_load_telemetry"] = load_telemetry
         logger.info(f"Cleaned dataset ready: {len(df):,} valid transactions across {df['Date'].nunique()} date(s).")
         return df
+
+    @staticmethod
+    def _collect_unmapped_car_parks(cp_series: pd.Series) -> Dict[str, int]:
+        """Count raw Car Park / Facility names that do not map to a canonical mall."""
+        if isinstance(cp_series, pd.DataFrame):
+            cp_series = cp_series.iloc[:, 0]
+        known_targets = {v.get("location", "") for v in CAR_PARK_MAPPING.values()}
+        unmapped: Dict[str, int] = {}
+        for raw_cp in cp_series.fillna("").astype(str).str.strip():
+            if not raw_cp:
+                unmapped["<BLANK>"] = unmapped.get("<BLANK>", 0) + 1
+                continue
+            norm_val = normalize_mall_name(raw_cp)
+            if norm_val == raw_cp and raw_cp not in CAR_PARK_MAPPING and raw_cp not in known_targets:
+                if not any(tag in norm_val for tag in ("01 -", "02 -", "03 -", "06 -")):
+                    unmapped[raw_cp] = unmapped.get(raw_cp, 0) + 1
+        return unmapped
+
+    @classmethod
+    def _attach_unmapped_telemetry(cls, out: pd.DataFrame, base_attrs: Dict, cp_series: Optional[pd.Series]) -> None:
+        """Preserve existing load telemetry and ensure unmapped_car_parks is populated even on direct frames."""
+        out.attrs.update(base_attrs)
+        if cp_series is None:
+            return
+        tel = dict(out.attrs.get("skidata_load_telemetry") or {})
+        if not tel.get("unmapped_car_parks"):
+            detected = cls._collect_unmapped_car_parks(cp_series)
+            if detected:
+                tel["unmapped_car_parks"] = detected
+                out.attrs["skidata_load_telemetry"] = tel
 
     @classmethod
     def transform_for_odoo_comparison(cls, df_raw: pd.DataFrame) -> pd.DataFrame:
@@ -271,6 +357,24 @@ class SkiDataTransactionProcessor:
         else:
             out["Payment"] = 0.0
         out["Mall_Name"] = mall_series
+        if "Exit Device" in df_dedup.columns:
+            out["Exit_Device"] = df_dedup["Exit Device"].fillna("").astype(str).str.strip()
+        elif "Payment Device" in df_dedup.columns:
+            out["Exit_Device"] = df_dedup["Payment Device"].fillna("").astype(str).str.strip()
+        if "Entry Date/Time" in df_dedup.columns:
+            out["In_Time"] = df_dedup["Entry Date/Time"].fillna("").astype(str)
+        if "Exit Date/Time" in df_dedup.columns:
+            out["Out_Time"] = df_dedup["Exit Date/Time"].fillna("").astype(str)
+        if "Transaction Date/Time" in df_dedup.columns:
+            out["Txn_Time"] = df_dedup["Transaction Date/Time"].fillna("").astype(str)
+        if car_park_col in df_dedup.columns:
+            col_cp = df_dedup[car_park_col]
+            if isinstance(col_cp, pd.DataFrame):
+                col_cp = col_cp.iloc[:, 0]
+            out["Raw_Car_Park"] = col_cp.fillna("").astype(str).str.strip()
+        else:
+            col_cp = None
+        cls._attach_unmapped_telemetry(out, df_raw.attrs, col_cp)
         return out.reset_index(drop=True)
 
     @classmethod
@@ -310,6 +414,17 @@ class SkiDataTransactionProcessor:
             if isinstance(col_data, pd.DataFrame):
                 col_data = col_data.iloc[:, 0]
             out["Mall_Name"] = col_data.map(normalize_mall_name)
+            out["Raw_Car_Park"] = col_data.fillna("").astype(str).str.strip()
         else:
+            col_data = None
             out["Mall_Name"] = "All Malls"
+        if "Exit Device" in df_clean.columns:
+            out["Exit_Device"] = df_clean["Exit Device"].fillna("").astype(str).str.strip()
+        if "Entry Date/Time" in df_clean.columns:
+            out["In_Time"] = df_clean["Entry Date/Time"].fillna("").astype(str)
+        if "Exit Date/Time" in df_clean.columns:
+            out["Out_Time"] = df_clean["Exit Date/Time"].fillna("").astype(str)
+        if "Transaction Date/Time" in df_clean.columns:
+            out["Txn_Time"] = df_clean["Transaction Date/Time"].fillna("").astype(str)
+        cls._attach_unmapped_telemetry(out, df_raw.attrs, col_data)
         return out.reset_index(drop=True)
